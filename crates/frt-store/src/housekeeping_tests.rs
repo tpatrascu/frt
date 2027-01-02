@@ -212,15 +212,17 @@ fn queries_and_statements_use_a_new_index() {
     let found = vec![vec![Value::UInt64(107)]];
     assert_eq!(ask(&test.app, 0, &wanted).unwrap(), found);
     assert!(!uses_index());
-    let old = test.app.kept_statement(0).lock().unwrap().clone().unwrap();
+    let kept = || (test.app.kept_statement(0).lock().unwrap().clone()).unwrap();
+    let (old, plan) = (kept(), kept().plan());
 
     store.open_app(APP, package(&index)).unwrap();
     quiet(store);
     assert!(uses_index());
     // The app that was opened before learns of it too.
     assert_eq!(ask(&test.app, 0, &wanted).unwrap(), found);
-    let new = test.app.kept_statement(0).lock().unwrap().clone().unwrap();
-    assert!(!Arc::ptr_eq(&old.1, &new.1));
+    // The statement stays, and only its plan is another one.
+    assert!(Arc::ptr_eq(&old, &kept()));
+    assert!(!Arc::ptr_eq(&plan, &kept().plan()));
     let change = |number| {
         let step = BatchStep::Sql {
             statement: 0,
@@ -999,7 +1001,7 @@ fn writing_goes_on_during_a_long_query() {
     }
 }
 
-/// Cleaning also renews the plans, but on a busy device it does not begin for a long time.
+/// On a busy device, the next pause does not begin for a long time.
 #[test]
 fn a_new_index_is_used_before_the_next_pause() {
     let test = Test::with(&all(), fast());
@@ -1012,14 +1014,24 @@ fn a_new_index_is_used_before_the_next_pause() {
         indexes: &index,
         ..Package::default()
     };
-    let (before, begin) = (store.own().plans(), Instant::now());
     let app = store.open_app(APP, package).unwrap();
-    while there(store).is_empty() || store.own().plans() == before {
+    // Only the next query looks for a better plan.
+    let plan = || {
+        app.kept_statement(0)
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .plan()
+    };
+    let (before, begin) = (plan(), Instant::now());
+    while there(store).is_empty() {
         assert_eq!(store.housekeeping().vacuums, 0);
         std::thread::sleep(Duration::from_millis(1));
-        assert!(begin.elapsed() < Duration::from_secs(20), "old plans");
+        assert!(begin.elapsed() < Duration::from_secs(20), "no index");
     }
     assert_eq!(ask(&app, 0, &[text("Paint")]).unwrap().len(), 1);
+    assert!(!Arc::ptr_eq(&before, &plan()));
     assert_eq!(store.housekeeping().vacuums, 0);
 }
 
@@ -1037,17 +1049,6 @@ fn an_index_stays_while_somebody_keeps_the_rights() {
     drop(kept);
     assert_eq!(there(store).len(), 1);
     assert!(store.own().drop_index(name).unwrap());
-}
-
-#[test]
-fn statements_are_prepared_again_for_a_new_index() {
-    let mut test = Test::with(&all(), eager());
-    test.commit(vec![done(1)]);
-    let old = test.app.plans_of_writer();
-    test.store.own().renew_plans();
-    test.commit(vec![done(1)]);
-    assert_ne!(test.app.plans_of_writer(), old);
-    assert_eq!(test.app.plans_of_writer(), Some(test.store.own().plans()));
 }
 
 #[test]

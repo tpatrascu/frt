@@ -1,6 +1,6 @@
 # FRT: leave all planning to fdb
 
-**Status.** Proposed on 2027-01-02. It needs fdb `4dbc924` or later, and `Cargo.lock` already names a later one (`c7646b8`).
+**Status.** Proposed and done on 2027-01-02, see [results](#results). It needs fdb `4dbc924` or later, and `Cargo.lock` already names a later one (`c7646b8`).
 **Scope.** Only `frt-store`, and one test of `frt-sim`. Nothing that is stored and no message changes. Reviewed against FRT `dfeb65f`. Continues [improvements_for_fdb2.md](improvements_for_fdb2.md).
 
 ## Summary
@@ -47,11 +47,11 @@ It is not about speed. No query is expected to become faster.
 
 ## Done when
 
-- [ ] `grep -rnE 'renew_plans|plans_of_writer|own\.plans' crates` finds nothing
-- [ ] The recursive query is in `prepared_queries_follow_tables_that_grow`, and the test passes
-- [ ] `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` and all tests of `frt-store` and `frt-sim` pass. `hostile` runs alone, see [test_resources.md](../plans/test_resources.md)
-- [ ] `frt_store.md` no longer says that the store renews plans
-- [ ] F-002 of `16f2a78` is marked as resolved in [REMEDIATION_STATE.md](../reviews/REMEDIATION_STATE.md)
+- [x] `grep -rnE 'renew_plans|plans_of_writer|own\.plans' crates` finds nothing
+- [x] The recursive query is in `prepared_queries_follow_tables_that_grow`, and the test passes
+- [x] `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` and all tests of `frt-store` and `frt-sim` pass. `hostile` runs alone, see [test_resources.md](../plans/test_resources.md)
+- [x] `frt_store.md` no longer says that the store renews plans
+- [x] F-002 of `16f2a78` is marked as resolved in [REMEDIATION_STATE.md](../reviews/REMEDIATION_STATE.md)
 
 **If fdb ever has to go back** to a version before `4dbc924`, this change has to go back too. The recursive query in `fdb_facts.rs` would show it.
 
@@ -70,3 +70,19 @@ Made on 2027-01-02 with the change above in a copy of FRT `343a8d3`, and fdb `c7
 
 - **So the second test does not say anything about this change in a debug build.** It fails during "batches with many rows", and how long that takes differs between builds of the same code. Why was not looked into. Compare release builds before the change goes to `main`.
 - **Not run:** Clippy, release builds, other crates, and the long random runs.
+
+## Results
+
+Done on 2027-01-02 on FRT `70375cf` with fdb `f25365a`.
+
+- **The change is as described above.** All tests of `frt-store` and `frt-sim` pass, but some with a time limit only when they run alone.
+- **The recursive query** has another plan after its table has grown, and does not read more rows than the same query prepared just then.
+- **Release builds do not differ.** Both tests ran alone, in turn with and without the change:
+
+| Test of `hostile` | With the change | Without it |
+| --- | --- | --- |
+| `no_limit_can_be_exceeded_alone` | Passed 3 of 3 | Passed 3 of 3 |
+| `a_hostile_app_does_not_stop_another_one_in_its_space` | Passed 1 of 1 | Passed 1 of 1 |
+
+- **Two tests failed once in debug builds while the computer was busy, and passed alone:** `a_receiver_that_never_reads_is_limited` (937 ms) and `a_hostile_app_does_not_stop_another_one_in_its_space` (a write took 1.3 s).
+- **Not run:** the long random runs of `frt-sim`.

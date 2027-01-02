@@ -224,7 +224,7 @@ An unaltered copy served as a control, and nothing was found in it.
 | Dropping an index and beginning a new log get a turn on the writer thread | Both fail during a transaction, and on this thread no batch can have one |
 | A full database is cleaned at once, also while others write | Nobody could write otherwise |
 | What has failed is tried again only after something else has changed | An idle store must not wake up for it |
-| After a new index, all queries and statements are prepared again | fdb chooses indexes only when it prepares |
+| After a new index, all queries and statements are prepared again | fdb chose indexes only when it prepared. **Since then,** it plans them again itself, and [the store no longer does](../specs/improvements_for_fdb3.md) |
 
 ### Open for the next phases
 

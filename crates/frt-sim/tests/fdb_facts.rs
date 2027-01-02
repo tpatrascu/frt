@@ -534,7 +534,8 @@ fn scans_do_not_announce_their_last_batch() {
 
 /// The store prepares the queries of an app while its tables are empty, and does not do it again as
 /// they grow. fdb plans them again by itself. Also with a second index that begins with `space`,
-/// which for an empty table is as good as the key.
+/// which for an empty table is as good as the key. That includes recursive queries since fdb
+/// `4dbc924`.
 #[test]
 fn prepared_queries_follow_tables_that_grow() {
     let dir = TempDir::new();
@@ -565,8 +566,18 @@ fn prepared_queries_follow_tables_that_grow() {
         ),
     ];
     let prepared = queries.map(|(query, most)| (session.prepare(query).unwrap(), query, most));
+    // Tasks 500, 25 and 1. fdb may read the whole table for a step, so no fixed number fits.
+    let recursive = "WITH RECURSIVE above (id, list) AS (
+             SELECT id, list FROM tasks WHERE space = $1 AND id = $2
+             UNION
+             SELECT t.id, t.list FROM above a JOIN tasks t ON t.space = $1 AND t.id = a.list
+         ) SELECT id FROM above";
+    let chain = session.prepare(recursive).unwrap();
+    let empty = chain.plan();
     let params = [Value::Int64(1), Value::Int64(500)];
-    for (statement, ..) in &prepared {
+    let mut all: Vec<_> = prepared.iter().map(|(statement, ..)| statement).collect();
+    all.push(&chain);
+    for statement in &all {
         session.execute_prepared(statement, &params).unwrap();
     }
     for (first, last) in [(1, 100), (101, 2_000), (2_001, 20_000)] {
@@ -586,7 +597,7 @@ fn prepared_queries_follow_tables_that_grow() {
             // Without this, it takes a moment.
             db.refresh_statistics(db.table_id(table).unwrap()).unwrap();
         }
-        for (statement, ..) in &prepared {
+        for statement in &all {
             session.execute_prepared(statement, &params).unwrap();
         }
     }
@@ -595,6 +606,13 @@ fn prepared_queries_follow_tables_that_grow() {
         let read = session.last_exec_stats().rows_scanned;
         assert!(read <= *most, "{read} rows for {query}");
     }
+    assert!(!Arc::ptr_eq(&empty, &chain.plan()), "the plan for no rows");
+    let new = session.prepare(recursive).unwrap();
+    let read = [&chain, &new].map(|statement| {
+        session.execute_prepared(statement, &params).unwrap();
+        session.last_exec_stats().rows_scanned
+    });
+    assert!(read[0] <= read[1], "{read:?} rows, the second one is new");
 }
 
 /// What live queries rely on.

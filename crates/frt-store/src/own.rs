@@ -352,8 +352,6 @@ pub(crate) struct Own {
     must_reopen: OnceLock<String>,
     writer: OnceLock<Weak<Writer>>,
     dead: Mutex<Dead>,
-    /// See [`Own::plans`].
-    plans: AtomicU64,
     /// The number of the last view for a live query.
     views: AtomicU64,
     write_hook: Mutex<Option<WriteHook>>,
@@ -487,7 +485,6 @@ impl Own {
             must_reopen: OnceLock::new(),
             writer: OnceLock::new(),
             dead: Mutex::default(),
-            plans: AtomicU64::new(0),
             views: AtomicU64::new(0),
             write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1033,7 +1030,6 @@ impl Own {
             let table = db.table_id(&parts.table.name)?;
             db.create_index_with_cancel(name, table, positions, false, token)
         })?;
-        self.renew_plans();
         self.at(Moment::IndexCreated);
         Ok(())
     }
@@ -1054,16 +1050,6 @@ impl Own {
         }
         self.at(Moment::IndexDropped);
         Ok(true)
-    }
-
-    /// Changes when a statement that was prepared before could be computed faster now. fdb itself
-    /// plans it again when its tables or their indexes have changed much, except for recursive ones.
-    pub(crate) fn plans(&self) -> u64 {
-        self.plans.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn renew_plans(&self) {
-        self.plans.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Rows were changed in a transaction, whether it was committed or not.
@@ -1273,10 +1259,7 @@ impl Own {
         self.writable()?;
         let mut on_portion = |_, _| self.go_on_unless(stop);
         let finished = receiver.finish(&self.store, Some(&mut on_portion));
-        self.observe_write(finished.map(drop))?;
-        // All its rows are new, and [`Own::save`] has not counted them.
-        self.renew_plans();
-        Ok(())
+        self.observe_write(finished.map(drop))
     }
 
     pub(crate) fn give_up_join(

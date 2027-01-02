@@ -362,7 +362,7 @@ impl Writer {
             app.write_text(&err.to_string());
             answer(&err)
         })?;
-        checker.set_rights(&self.own, rights);
+        checker.set_rights(rights);
         let token = CancelToken::new();
         checker.session.fdb.set_cancel_token(Some(token.clone()));
         let timer = token.clone();

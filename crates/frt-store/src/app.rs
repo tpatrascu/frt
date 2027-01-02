@@ -198,9 +198,9 @@ impl Query {
     }
 }
 
-/// `None` if a change of rights has made it unusable. All sessions of the app can use it, as long as
-/// [`Own::plans`] returns this number.
-type Prepared = Mutex<Option<(u64, Arc<PreparedStatement>)>>;
+/// `None` if a change of rights has made it unusable. All sessions of the app can use it. fdb plans it
+/// again by itself when its tables have grown or have another index.
+type Prepared = Mutex<Option<Arc<PreparedStatement>>>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
@@ -439,14 +439,6 @@ impl App {
         })
     }
 
-    /// What [`Own::plans`] returned when the thread that writes last prepared something.
-    #[cfg(test)]
-    pub(crate) fn plans_of_writer(&self) -> Option<u64> {
-        lock(&self.inner.checker)
-            .as_ref()
-            .map(|checker| checker.plans)
-    }
-
     /// Where the statement of a query is kept.
     #[cfg(test)]
     pub(crate) fn kept_statement(&self, number: usize) -> &Prepared {
@@ -568,16 +560,12 @@ impl Inner {
         again: bool,
     ) -> fdb::Result<Arc<PreparedStatement>> {
         let (query, prepared) = &self.queries[number];
-        let plans = self.own.plans();
-        if !again
-            && let Some((made_for, prepared)) = &*lock(prepared)
-            && *made_for == plans
-        {
+        if !again && let Some(prepared) = &*lock(prepared) {
             return Ok(Arc::clone(prepared));
         }
         // Not while holding the lock: another query with more time must not wait for this one.
         let new = Arc::new(session.fdb.prepare(&query.sql)?);
-        *lock(prepared) = Some((plans, Arc::clone(&new)));
+        *lock(prepared) = Some(Arc::clone(&new));
         Ok(new)
     }
 
@@ -589,7 +577,7 @@ impl Inner {
     pub(crate) fn forget(&self, number: usize, old: &Arc<PreparedStatement>) {
         let mut prepared = lock(&self.queries[number].1);
         // Another session may have prepared it again already.
-        if (prepared.as_ref()).is_some_and(|(_, prepared)| Arc::ptr_eq(prepared, old)) {
+        if (prepared.as_ref()).is_some_and(|prepared| Arc::ptr_eq(prepared, old)) {
             *prepared = None;
         }
     }
@@ -697,8 +685,6 @@ pub(crate) struct Checker {
     pub(crate) session: UserSession,
     /// The rights of the app for which the tables are known.
     rights: Arc<Rights>,
-    /// What [`Own::plans`] has returned then.
-    plans: u64,
     /// The tables as the app sees them with these rights.
     known: BTreeMap<TableNo, IngestTarget>,
     /// The same for the statements that were used.
@@ -744,7 +730,6 @@ impl Checker {
     pub(crate) fn new(app: &Inner, rights: &Arc<Rights>) -> fdb::Result<Self> {
         Ok(Self {
             rights: Arc::clone(rights),
-            plans: app.own.plans(),
             session: app.session(&TRYING)?,
             known: BTreeMap::new(),
             statements: BTreeMap::new(),
@@ -758,11 +743,9 @@ impl Checker {
 
     /// Must come before the other calls. fdb only notices that a table is outdated once it gets rows,
     /// and by then these would have other columns.
-    pub(crate) fn set_rights(&mut self, own: &Own, rights: &Arc<Rights>) {
-        let plans = own.plans();
-        if !Arc::ptr_eq(&self.rights, rights) || self.plans != plans {
+    pub(crate) fn set_rights(&mut self, rights: &Arc<Rights>) {
+        if !Arc::ptr_eq(&self.rights, rights) {
             self.rights = Arc::clone(rights);
-            self.plans = plans;
             self.forget();
         }
     }
@@ -971,14 +954,14 @@ impl TestChecker {
     pub(crate) fn read(&mut self, table: TableNo, key: &Key) -> fdb::Result<Option<Row>> {
         let all = self.app.own.keep_rights();
         let rights = all.get(&self.app.id).expect("is installed");
-        self.checker.set_rights(&self.app.own, rights);
+        self.checker.set_rights(rights);
         self.checker.read(&self.app, table, key)
     }
 
     pub(crate) fn check(&mut self, changes: &[RowChange]) -> std::result::Result<(), Answer> {
         let all = self.app.own.keep_rights();
         let rights = all.get(&self.app.id).ok_or(Answer::Revoked)?;
-        self.checker.set_rights(&self.app.own, rights);
+        self.checker.set_rights(rights);
         let result = self.checker.check(&self.app, changes);
         result.map_err(|err| {
             self.app.write_log(&self.checker.session, &err);

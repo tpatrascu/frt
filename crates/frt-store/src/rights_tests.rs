@@ -474,7 +474,7 @@ fn the_same_grant_changes_nothing() {
     let app = store
         .install(REPORTS, &reports(), &queries(&[ALL_TASKS]))
         .unwrap();
-    let kept = || app.kept_statement(0).lock().unwrap().clone().unwrap().1;
+    let kept = || app.kept_statement(0).lock().unwrap().clone().unwrap();
     let (before, grants) = (kept(), store.own().run("SHOW GRANTS"));
     store.change_grant(REPORTS, &reports()).unwrap();
     assert_eq!(ask(&app, 0, &[]).unwrap().len(), 1);

@@ -533,12 +533,6 @@ impl Store {
         self.sync.next_ms()
     }
 
-    /// How often statements had to be prepared again. Only for tests.
-    #[doc(hidden)]
-    pub fn plans(&self) -> u64 {
-        self.own.plans()
-    }
-
     /// Why each own change in [`SpaceState::refused`] did not apply at its final place. A decision
     /// about members has no reason. Waits for the thread that writes.
     pub fn refusals(&self, space: u64) -> Result<BTreeMap<u64, Option<Refusal>>> {

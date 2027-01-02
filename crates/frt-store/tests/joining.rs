@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use frt_store::outside::Stage;
 use frt_store::own::Role;
-use frt_store::store::Settings;
 use frt_store::sync::{Delivered, SyncEvent};
 use frt_sync::crypto::{ConnectionSecret, Signature};
 use frt_sync::decide::Wish;
@@ -205,27 +204,6 @@ fn whoever_disappears_while_joining_holds_up_others_for_a_minute() {
     world.joined.extend([1, 2]);
     world.settle();
     world.assert_equal();
-}
-
-/// An app was installed while its tables were empty. Its statements must not stay as they were
-/// prepared then.
-#[test]
-fn statements_are_prepared_again_after_joining() {
-    let mut world = donor_and_stranger();
-    // They are also prepared again in the first pause.
-    world.settings = || Settings {
-        housekeeping_pause: Duration::from_secs(3_600),
-        ..stores::settings()
-    };
-    world.open_again(1);
-    can_be_reached(&world, 1);
-    let invited = invite(&world, 0, Role::Writer);
-    world.link(0, 1);
-    let before = world.store(1).plans();
-    world.store(1).join(invited).unwrap();
-    world.settle();
-    assert_eq!(stages(&mut world, 1).last(), Some(&Stage::Joined));
-    assert_eq!(world.store(1).plans(), before + 1);
 }
 
 /// Once more after each letter, a connection breaks or a store ends.
