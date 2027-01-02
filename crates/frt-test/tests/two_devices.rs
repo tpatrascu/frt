@@ -210,7 +210,7 @@ fn a_late_change_of_a_former_writer_is_a_conflict() {
     assert!(titles(&bob).is_empty());
 }
 
-/// A removed person keeps old rows, so the end of the test does not compare them.
+/// A removed person has no rows anymore, so the end of the test does not compare them.
 #[frt_test::test(schema = "tests/app/schema.sql")]
 fn a_removed_person_gets_nothing_more(t: &mut Test) {
     let (ana, bob) = t.two_devices("Project X");
@@ -221,7 +221,26 @@ fn a_removed_person_gets_nothing_more(t: &mut Test) {
     create(&ana, 2, "Sand");
     t.settle();
     assert_eq!(titles(&bob), ["Paint", "Sand"]);
-    assert_eq!(titles(&cem), ["Paint"]);
+    assert!(titles(&cem).is_empty());
+}
+
+/// Until it hears of it, it has what it had, and can also write.
+#[frt_test::test(schema = "tests/app/schema.sql")]
+fn a_removed_person_without_a_connection_deletes_everything_later(t: &mut Test) {
+    let (ana, bob) = t.two_devices("Project X");
+    let cem = t.invite(ana.space, "Cem", Role::Writer);
+    create(&ana, 1, "Paint");
+    t.settle();
+    t.disconnect(&cem);
+    t.remove(ana.space, &cem);
+    create(&cem, 2, "Sand");
+    t.settle();
+    assert_eq!(titles(&cem), ["Paint", "Sand"]);
+    t.connect(&cem);
+    t.settle();
+    assert!(titles(&cem).is_empty());
+    assert_eq!(titles(&ana), ["Paint"]);
+    assert_eq!(titles(&bob), ["Paint"]);
 }
 
 #[frt_test::test(schema = "tests/app/schema.sql")]

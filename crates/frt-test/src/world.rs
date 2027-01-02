@@ -19,6 +19,7 @@ use frt_app_schema::{AppSchema, schema_id};
 use frt_store::app_schema::store_schema;
 use frt_store::grant::AppId;
 use frt_store::limits::Rate;
+use frt_store::outside::Stage;
 use frt_store::own::{Identity, Role, TestSpace};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
@@ -485,9 +486,14 @@ impl World {
                 | SyncEvent::ListWanted { .. }
                 | SyncEvent::SignersWanted { .. }
                 | SyncEvent::State { .. } => {}
-                // In these worlds, everybody is in the space from the beginning.
+                // A device that was removed deletes its copy, and nobody else has to do anything.
                 SyncEvent::SpaceGone { .. }
-                | SyncEvent::Outside { .. }
+                | SyncEvent::Outside {
+                    stage: Stage::Deleting | Stage::Gone,
+                    ..
+                } => {}
+                // In these worlds, everybody is in the space from the beginning.
+                SyncEvent::Outside { .. }
                 | SyncEvent::Answer { .. }
                 | SyncEvent::Asked { .. }
                 | SyncEvent::LeaveAsked { .. } => panic!("nobody joins or leaves here"),

@@ -90,7 +90,8 @@ impl Test {
         (self.world).decide(space, &Wish::SetRole { person, role }, &what);
     }
 
-    /// The home decides that somebody is no longer a member. The device keeps what it has.
+    /// The home decides that somebody is no longer a member. As soon as the device hears that, it
+    /// deletes all rows of the space, also changes that nobody else has yet.
     #[track_caller]
     pub fn remove(&mut self, space: u64, device: &Device) {
         let person = self.world.person_key(device.node);
