@@ -225,6 +225,10 @@ impl Loop {
             })
             .collect();
         for db in news {
+            // It can end with each call. The next service begins with the whole list again.
+            if !self.sync.as_ref().is_some_and(Sync::is_ready) {
+                return;
+            }
             let life = self.lives.get(&db);
             if let Some(run) = life
                 .filter(|l| l.phase() == Phase::Running)
@@ -289,10 +293,15 @@ impl Loop {
     /// A store has a channel to the service from here on. Its last one belonged to an earlier store,
     /// or is lost. If this is not possible and the service waits for it, it hears of that.
     pub(super) fn attach_sync(&mut self, db: DatabaseId, run: u64) {
-        let Some(sync) = self.sync.as_mut().filter(|sync| sync.is_ready()) else {
+        let Some(sync) = &mut self.sync else {
             return;
         };
+        // Also if the service is not ready. Otherwise the next one would never greet this store, and
+        // the store would keep its place.
         sync.greeting.remove(&db);
+        if !sync.is_ready() {
+            return;
+        }
         let is_needed = sync.needed.remove(&db);
         sync.lost.remove(&db);
         if sync.attached.get(&db).is_some_and(|(of, _)| *of == run) {
