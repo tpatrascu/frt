@@ -657,7 +657,7 @@ fn top_of_buffer(width: u32, height: u32) -> PixelRect {
 }
 
 /// Where an element is, unless it is hidden. A hidden one still knows its last place.
-fn place_of(host: &MasonryHost, widget: WidgetId) -> Option<Rect> {
+pub(crate) fn place_of(host: &MasonryHost, widget: WidgetId) -> Option<Rect> {
     let is_hidden = host.get_widget(widget)?.ctx().is_stashed();
     host.widget_window_rect(widget).filter(|_| !is_hidden)
 }

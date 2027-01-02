@@ -29,6 +29,7 @@ use crate::binding::{
 };
 use crate::elements::WhenSlot;
 use crate::host::{HostSignal, MasonryHost};
+use crate::layer::place_of;
 use crate::pages::ListRows;
 
 /// Where all rows of a list are in the window.
@@ -1524,8 +1525,9 @@ impl<R: Row, C> KeyedList<R, C> {
     }
 
     /// Every row that can be drawn, with its place in the window. Many of them are outside of the list.
+    /// A hidden list has none: something else is at its place.
     pub(crate) fn row_places(&self, host: &MasonryHost) -> Option<RowPlaces<R::Key>> {
-        let list = host.widget_window_rect(self.widget_id)?;
+        let list = place_of(host, self.widget_id)?;
         let bound = self.slots.iter().filter(|it| !it.stashed);
         let place = |y: f64| {
             let y = list.y0 + y;

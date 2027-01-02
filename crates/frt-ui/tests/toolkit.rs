@@ -2355,6 +2355,96 @@ fn a_click_on_the_hidden_part_of_a_row_hits_nothing_else() {
     assert!((25..61).contains(&hits), "{hits}");
 }
 
+/// A page with buttons is where a list was. Rows that come, go and move there mean nothing to a click.
+#[test]
+fn clicks_do_not_reach_the_rows_of_a_hidden_list() {
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart, KeyedList, KeyedListConfig, RawWidget};
+
+    let has_list = FrameStateId(1);
+    let shown = move |wanted: bool| {
+        Binding::frame_state(has_list, wanted, move |state| {
+            (state.get(has_list).is_none() || state.get_bool(has_list)) == wanted
+        })
+    };
+    let config = KeyedListConfig::new(36.0, 400.0, 216.0).with_overscan_screens(1.0);
+    let (list, list_widget) = KeyedList::<Task, TaskCmd>::new(TASKS_QUERY, config, |row| {
+        let toggle = Box::new(|key: &i64, next| TaskCmd::Toggle(*key, next));
+        row.checkbox(ColumnMask::of(COL_DONE), |t| t.done, Some(toggle));
+    });
+    let button = |number: i64| {
+        let command = move || TaskCmd::Toggle(number, true);
+        Button::new("a button that is wide").on_click(command)
+    };
+    let buttons = || (-6..0).fold(UiColumn::new().gap(0.0), |page, it| page.child(button(it)));
+    let root = UiColumn::new()
+        .gap(0.0)
+        .child(When::new(shown(true), || RawWidget(list_widget)))
+        .child(When::new(shown(false), buttons));
+    let (tree, bindings) = build_ui(root);
+    let host = MasonryHost::new(tree, HostConfig::new(400, 260, load_test_fonts()));
+    let renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+    let mut driver = frt_ui::FrameDriver::new(host, bindings, renderer);
+    driver.register_list::<Task>(list);
+
+    let rows = make_task_rows(0..8);
+    let mut source = CoalescingFrameSource::new();
+    let mut frame = 0;
+    let mut show = |driver: &mut frt_ui::FrameDriver<TaskCmd>, bundle: Option<(u64, Bundle)>| {
+        // A click changes how a button looks. Only without that, the rows alone make no new frame.
+        while driver.frame_requested() {
+            frame += 1;
+            driver.on_frame(frame, 0, &mut source).expect("a frame");
+        }
+        frame += 1;
+        if let Some((version, bundle)) = bundle {
+            let query_id = TASKS_QUERY;
+            source.push_commit(Version(version), vec![GroupBundlePart { query_id, bundle }]);
+        }
+        driver.notify_changed();
+        driver.on_frame(frame, 0, &mut source).expect("a frame");
+        frame
+    };
+    // Which button a click at each place reaches.
+    let click = |driver: &mut frt_ui::FrameDriver<TaskCmd>, frame: u64| {
+        let clicked = (0..260).step_by(4).filter_map(|y| {
+            let mut outbox = CommandOutbox::new();
+            let event = |is_down| PointerButtonEvent {
+                button: Some(PointerButton::Primary),
+                pointer: primary_pointer(),
+                state: pointer_state(12.0, f64::from(y), is_down),
+            };
+            driver.on_pointer_event(frame, PointerEvent::Down(event(true)), None, &mut outbox);
+            driver.on_pointer_event(frame, PointerEvent::Up(event(false)), None, &mut outbox);
+            match outbox.take_all().as_slice() {
+                [] => None,
+                [TaskCmd::Toggle(number, _)] => Some((y, *number)),
+                others => panic!("at {y}: {others:?}"),
+            }
+        });
+        clicked.collect::<Vec<_>>()
+    };
+
+    let all = Bundle::snapshot(Version(1), make_batch(&rows));
+    show(&mut driver, Some((1, all)));
+    driver.set_frame_state(has_list, FrameValue::Bool(false));
+    let frame = show(&mut driver, None);
+    let before = click(&mut driver, frame);
+    let reached: std::collections::BTreeSet<_> = before.iter().map(|(_, number)| *number).collect();
+    assert_eq!(reached, (-6..0).collect());
+
+    let gone = |row: usize| (Some(rows[row]), None);
+    for (version, changes) in [
+        (2, vec![gone(1)]),
+        (3, vec![gone(0), gone(4)]),
+        (4, vec![(None, Some(rows[0]))]),
+        (5, [0, 2, 3, 5, 6, 7].map(gone).to_vec()),
+        (6, rows.iter().map(|row| (None, Some(*row))).collect()),
+    ] {
+        let frame = show(&mut driver, Some((version, delta_many(version, &changes))));
+        assert_eq!(click(&mut driver, frame), before, "version {version}");
+    }
+}
+
 fn text_of(host: &MasonryHost, area: masonry_core::core::WidgetId) -> String {
     let area = host.get_widget(area).expect("a field");
     let area = area.downcast::<masonry::widgets::TextArea<true>>();
