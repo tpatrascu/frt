@@ -348,6 +348,16 @@ Before, the runs excused devices that lag behind if the server had lost everythi
   - **A gap in the log on a server that had lost everything.** A computer that signs lists repeated the log for a new device from the last list on, although nobody had brought what is before that yet. The server then seemed to have all of it, and a device that was off never got the middle part. Now it begins with what the server lacks. This mistake was in phase C from the start.
   - **The known limit of then 10 minutes** (see below): a device whose connection nobody has brought in time. The runs now know it. They let such a device meet somebody, and only then compare.
 
+### After the second rebase on main (2027-01-02)
+
+Done after everything below was finished.
+
+- **A device that was removed also deletes its copy if it hears of that from the mailbox.** On `main`, it does so when it gets the notice from another device. With a server, it can read the entry of the log that removes it before it meets anybody. Before the rebase, it then kept its copy and only showed who had removed it. Now it deletes the copy right away, and its service no longer asks the server for this space. A store also looks for this when it opens, in case it ended between the two. No test has a crash at exactly that point. The test `whoever_hears_of_the_removal_from_the_mailbox_deletes_the_copy_too` fails without this.
+- **The random runs of the mailbox follow the new rule of the server:** a device that is taken off one list and is still in another space stays connected, and only hears that it is behind.
+- **Limit:** on `main`, the home shows its own changes as "only here" until another device has said that it has them. Nobody says that through the mailbox. So if the home meets nobody directly, its changes look as if they were only there, although the server and others have them. It says too little, never too much.
+
+**Checks after this rebase:** `cargo fmt`, `cargo clippy -D warnings`, and the two tests in `joining.rs` about a device that was removed pass. The other tests and the random runs had not run again when `main` was moved to this. The tables below are from before the rebase.
+
 ### Every owner can sign (2027-01-02)
 
 Decided by the user: every owner can sign the list of devices, and the key for it is replaced by itself when somebody is no longer an owner. How it works is in the [specification](../specs/frt_server.md#41-how-devices-use-it).
@@ -424,6 +434,10 @@ Decided by the user: every owner can sign the list of devices, and the key for i
 
 - **Open:** the long random runs: 20,000 of `--test mailbox`, which phase F asks for, and those of `--test net`. The user decides when they run.
 - **Not about the server, and the same on `main`:** in rare runs of `--test net`, devices that were removed and the others keep waking each other for hours. `--seed 27014001` starts 3,941 stores for 32 changes. The median of 300 other runs is 38. Nobody has looked for the cause yet.
+- **Open from [D11](server_o1_plan.md#4-decisions), which was accepted after this phase was finished:**
+  - The names of the streams are computed from the tag, which the server knows. So it can find out which stream is the log, and whether somebody whose public key it knows is in the space. They should come from a key that only members have.
+  - Stream and number are not checked together with the encryption, only the tag. So a server could pass off one piece as another. What is inside is signed, so it cannot forge anything.
+  - The text search of the [exit check in the plan](server_o1_plan.md#7-c--devices-use-the-mailbox) with real devices.
 - **D:** names and TCP in the addresses of a server. The devices only use IP addresses so far. A code that has only a name is accepted, but the server is then never reachable.
 - **F:** the other planted mistakes, and a hostile server against real stores. So far, only one test of the state machine has answers that make no sense.
 - **Before teams share a server:** 1,000 real devices with this code. The end-to-end tests have at most three. That only one of many brings a piece is tested with 300 devices in the state machine.

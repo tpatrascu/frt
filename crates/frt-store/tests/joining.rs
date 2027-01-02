@@ -8,13 +8,16 @@ use std::time::{Duration, Instant};
 use frt_store::outside::Stage;
 use frt_store::own::Role;
 use frt_store::store::Settings;
-use frt_store::sync::SyncEvent;
-use frt_sync::crypto::ConnectionSecret;
+use frt_store::sync::{Delivered, SyncEvent};
+use frt_sync::crypto::{ConnectionSecret, Signature};
+use frt_sync::decide::Wish;
 use frt_sync::identity::{Invitation, SpaceDatabase};
 use frt_sync::join::NewInvitation;
+use frt_sync::mail::{FromMail, ToMail, What};
 use frt_sync::message::{LeaveRequest, Message};
 use frt_sync::names::{Name, PersonCard};
 use frt_sync::outside::CannotLeave;
+use frt_sync::server::{Purpose, SealedKey, Server, ServerKey, SignerLink};
 use stores::{BEGIN_MS, SPACE, World, insert, key_of, note, person};
 
 const OTHER: u64 = 8;
@@ -629,6 +632,109 @@ fn a_device_that_was_removed_deletes_its_copy() {
     assert_gone(&world, 1);
     // Whoever wants to leave at the same moment finds nothing left to do.
     assert_eq!(leave(&world, 1, SPACE), Ok(()));
+}
+
+fn public(seed: u8) -> [u8; 32] {
+    ConnectionSecret::from_seed([seed; 32]).public().0
+}
+
+/// What the store has told the service about the mailbox.
+fn told_mail(world: &mut World, at: usize) -> Vec<ToMail> {
+    let news = world.news(at).into_iter();
+    news.filter_map(|event| match event {
+        SyncEvent::Mail { said, .. } => Some(*said),
+        SyncEvent::Failed { reason, .. } => panic!("{reason}"),
+        _ => None,
+    })
+    .collect()
+}
+
+/// The entry of the log can come from the mailbox, before the device meets anybody who has a notice.
+#[test]
+fn whoever_hears_of_the_removal_from_the_mailbox_deletes_the_copy_too() {
+    let mut world = World::new(&[Role::Writer]);
+    world.link(0, 1);
+    (0..2).for_each(|at| can_be_reached(&world, at));
+    world.commit(0, vec![insert(SPACE, 1, "Hello")]);
+    let key = ServerKey(public(50));
+    let copy = SealedKey::seal(key_of(0), key, &[52; 32]).unwrap();
+    let server = Some(Server {
+        key,
+        addresses: vec!["192.0.2.1:7843".into()],
+        purpose: Purpose::Mailbox,
+        account: public(51),
+        signers: vec![SignerLink {
+            key: public(52),
+            sig: Signature([53; 64]),
+        }],
+        copies: [(key_of(0), copy)].into(),
+    });
+    let wish = Wish::SetServer { server };
+    world.store(0).govern(SPACE, &wish, &person(0)).unwrap();
+    world.settle();
+    assert_eq!(world.rows(1).len(), 1);
+    let stock = |said: Vec<ToMail>| {
+        let mut stocks = said.into_iter().filter_map(|said| match said {
+            ToMail::Stock(stock) => Some(stock),
+            _ => None,
+        });
+        stocks.next_back().expect("there is a server")
+    };
+    let old = stock(told_mail(&mut world, 0)).at;
+    assert_eq!(stock(told_mail(&mut world, 1)).at, old);
+
+    world.cut(0, 1);
+    let wish = Wish::RemoveMember { person: key_of(1) };
+    world.store(0).govern(SPACE, &wish, &person(0)).unwrap();
+    world.settle();
+    let say = |world: &World, at: usize, said: FromMail| {
+        assert_eq!(
+            world.store(at).mail(SPACE, &said.encode()),
+            Delivered::Taken
+        );
+    };
+    say(&world, 0, FromMail::At { tag: old });
+    let has = stock(told_mail(&mut world, 0));
+    let mut lines = has.lines.iter();
+    let log = lines.find(|line| matches!(line.what, What::Log(_)));
+    let log = *log.expect("the home has the log");
+    let load = FromMail::Load {
+        id: 1,
+        what: log.what,
+        after: log.after,
+        up_to: log.last,
+    };
+    say(&world, 0, load);
+    let said = told_mail(&mut world, 0);
+    let piece = said.into_iter().find_map(|said| match said {
+        ToMail::Piece { piece, .. } => piece,
+        _ => None,
+    });
+    let (last, bytes) = piece.expect("it has just said so");
+    assert_eq!(last, log.last);
+
+    say(&world, 1, FromMail::At { tag: old });
+    say(
+        &world,
+        1,
+        FromMail::Take {
+            id: 1,
+            tag: old,
+            bytes,
+        },
+    );
+    world.wait(1);
+    let news = world.news(1);
+    let is_told =
+        |event: &SyncEvent| matches!(event, SyncEvent::Members { is_removed, .. } if *is_removed);
+    assert!(news.iter().any(is_told), "the host hears why");
+    let mut mail = news.iter().filter_map(|event| match event {
+        SyncEvent::Mail { said, .. } => Some(&**said),
+        _ => None,
+    });
+    // The service does not ask for this space anymore.
+    assert_eq!(mail.next_back(), Some(&ToMail::Nothing));
+    assert_gone(&world, 1);
 }
 
 /// Deleting needs several transactions. The store closes between two of them.
