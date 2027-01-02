@@ -8,7 +8,7 @@ use std::io;
 
 use frt_sync::crypto::{DeviceKey, DeviceSecret, PersonKey, SpaceTag};
 use frt_sync::decide::{Signed, Wish, admitting};
-use frt_sync::governance::{Role, SignedGovOp};
+use frt_sync::governance::{GovOp, Role, SignedGovOp};
 use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::message::RemovedNotice;
 use frt_sync::names::Name;
@@ -47,6 +47,9 @@ impl From<&Wish> for Sent {
             },
             Wish::SetServer { server } => Sent::SetServer {
                 server: server.as_ref().map(Server::encode),
+            },
+            Wish::SetSigners { .. } => Sent::SetSigners {
+                op: wish.op(None).expect("it begins no epoch").encode(),
             },
         }
     }
@@ -102,6 +105,12 @@ impl TryFrom<Sent> for Wish {
                     server: server.map_err(|err| err.to_string())?,
                 }
             }
+            Sent::SetSigners { op } => match GovOp::decode(&op) {
+                Ok(GovOp::SetSigners { base, next, copies }) => {
+                    Wish::SetSigners { base, next, copies }
+                }
+                _ => return Err("not a key for a server".into()),
+            },
         })
     }
 }

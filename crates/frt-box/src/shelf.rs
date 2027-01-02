@@ -13,8 +13,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::account::{
-    AccountError, AccountLimits, AccountOrigin, AccountRecord, RegistrationPolicy, SpaceList,
-    validate_contact, validate_ed25519_public,
+    AccountError, AccountLimits, AccountOrigin, AccountRecord, CurrentSigner, RegistrationPolicy,
+    SpaceList, validate_contact, validate_ed25519_public,
 };
 use crate::feed::NewsItem;
 use crate::message::{
@@ -23,9 +23,9 @@ use crate::message::{
     RegisterOutcome, StreamRange,
 };
 use crate::{
-    AccountKey, ConnectionKey, HOUR_MS, MAX_GET_BYTES, MAX_GET_PIECES, MAX_MESSAGE_BYTES,
-    MAX_NEWS_PIECE_BYTES, MAX_RETENTION_MS, MAX_SUPERSEDED_PER_SPACE, MAX_VARIANTS_PER_NUMBER,
-    SpaceTag, StreamKind, StreamRef,
+    AccountKey, ConnectionKey, HOUR_MS, MAX_CHAINS, MAX_GET_BYTES, MAX_GET_PIECES,
+    MAX_MESSAGE_BYTES, MAX_NEWS_PIECE_BYTES, MAX_RETENTION_MS, MAX_SUPERSEDED_PER_SPACE,
+    MAX_VARIANTS_PER_NUMBER, SpaceTag, StreamKind, StreamRef,
 };
 
 /// Maximum per-IP signup buckets tracked simultaneously in memory.
@@ -36,6 +36,11 @@ const MAX_IP_SIGNUP_BUCKETS: usize = 65_536;
 pub struct SpaceRecord {
     pub space_id: u64,
     pub account: AccountKey,
+    /// The first key that could sign its lists, if it was not the account itself.
+    pub chain: Option<AccountKey>,
+    /// The place in that chain of the key that has signed the last list, 0 for the account. A list of
+    /// a later key is always newer, whatever its number says.
+    pub signer_place: u32,
     pub tag: SpaceTag,
     pub list_number: u64,
     /// When the server has first heard of this name.
@@ -314,6 +319,9 @@ struct StreamEntry {
 struct TagEntry {
     space_id: u64,
     account: AccountKey,
+    /// See [`SpaceRecord::chain`].
+    chain: Option<AccountKey>,
+    signer_place: u32,
     tag: SpaceTag,
     list_number: u64,
     began_ms: u64,
@@ -335,6 +343,14 @@ struct TagEntry {
 }
 
 impl TagEntry {
+    fn is_same_space(&self, list: &SpaceList) -> bool {
+        self.account == list.account && self.chain == list.signers.first().map(|first| first.key)
+    }
+
+    fn is_older_than(&self, list: &SpaceList) -> bool {
+        (list.signers.len() as u32, list.number) > (self.signer_place, self.list_number)
+    }
+
     /// Up to where every device on the list has confirmed.
     fn done_by_all(&self) -> u64 {
         if self.done.len() < self.keys.len() {
@@ -386,6 +402,8 @@ impl TagEntry {
         SpaceRecord {
             space_id: self.space_id,
             account: self.account,
+            chain: self.chain,
+            signer_place: self.signer_place,
             tag: self.tag,
             list_number: self.list_number,
             began_ms: self.began_ms,
@@ -491,6 +509,7 @@ impl Shelf {
             if validate_ed25519_public(&rec.key.0).is_err()
                 || validate_contact(rec.contact.as_deref()).is_err()
                 || rec.limits.validate().is_err()
+                || rec.signers.len() > MAX_CHAINS
             {
                 return Err(ShelfLoadError::InvalidRecord);
             }
@@ -532,9 +551,12 @@ impl Shelf {
         }
 
         for (space_id, mut recs) in per_space_tags {
-            recs.sort_by_key(|r| r.list_number);
-            let account = recs[0].account;
-            if recs.iter().any(|r| r.account != account) {
+            recs.sort_by_key(|r| (r.signer_place, r.list_number));
+            let (account, chain) = (recs[0].account, recs[0].chain);
+            if recs
+                .iter()
+                .any(|r| r.account != account || r.chain != chain)
+            {
                 return Err(ShelfLoadError::InvalidRecord);
             }
             let head_rec = recs
@@ -574,6 +596,8 @@ impl Shelf {
                     TagEntry {
                         space_id,
                         account,
+                        chain,
+                        signer_place: rec.signer_place,
                         tag,
                         list_number: rec.list_number,
                         began_ms: rec.began_ms,
@@ -728,6 +752,7 @@ impl Shelf {
             limits,
             created_at_ms: now_ms,
             origin: AccountOrigin::Admin,
+            signers: BTreeMap::new(),
         };
         self.accounts.insert(
             key,
@@ -1036,6 +1061,7 @@ impl Shelf {
             limits: self.policy.open_limits,
             created_at_ms: now_ms,
             origin: AccountOrigin::OpenRegistration,
+            signers: BTreeMap::new(),
         };
         self.open_account_count += 1;
         self.accounts.insert(
@@ -1056,7 +1082,7 @@ impl Shelf {
         }
     }
 
-    /// Handle `Register(list)`, verifying the account's signature, monotonic number, and limits.
+    /// Handle `Register(list)`, verifying who has signed it, monotonic number, and limits.
     pub fn register(&mut self, list: SpaceList, now_ms: u64) -> RegisterResult {
         let mut disk_ops = Vec::new();
         let mut cut_off = CutOff::default();
@@ -1085,6 +1111,18 @@ impl Shelf {
             };
         }
 
+        let signer = match self.signer_of(&list) {
+            Ok(signer) => signer,
+            Err(outcome) => {
+                return RegisterResult {
+                    outcome,
+                    disk_ops,
+                    cut_off,
+                };
+            }
+        };
+        let account = list.account;
+
         let outcome = match list.replaces {
             None => {
                 self.register_without_replace(list, limits, now_ms, &mut disk_ops, &mut cut_off)
@@ -1093,12 +1131,47 @@ impl Shelf {
                 self.register_with_replace(list, old_tag, now_ms, &mut disk_ops, &mut cut_off)
             }
         };
+        if let (RegisterOutcome::Ok | RegisterOutcome::Added, Some((chain, signer))) =
+            (outcome, signer)
+        {
+            let record = &mut self.accounts.get_mut(&account).unwrap().record;
+            if record.signers.insert(chain, signer) != Some(signer) {
+                disk_ops.push(DiskOp::PutAccount(record.clone()));
+            }
+        }
 
         RegisterResult {
             outcome,
             disk_ops,
             cut_off,
         }
+    }
+
+    /// The chain of whoever has signed `list`, and how far it goes. `None` if it was the account.
+    ///
+    /// The chain has to go on from the last key that the server has seen. So nobody can sign who had an
+    /// older one, and if one key names two that replace it, only the first one counts.
+    fn signer_of(
+        &self,
+        list: &SpaceList,
+    ) -> Result<Option<(AccountKey, CurrentSigner)>, RegisterOutcome> {
+        let (Some(first), Some(last)) = (list.signers.first(), list.signers.last()) else {
+            return Ok(None);
+        };
+        let known = &self.accounts[&list.account].record.signers;
+        match known.get(&first.key) {
+            Some(known) => {
+                let same = list.signers.get(known.place as usize - 1);
+                if same.is_none_or(|same| same.key != known.key) {
+                    return Err(RegisterOutcome::Refused);
+                }
+            }
+            None if known.len() >= MAX_CHAINS => return Err(RegisterOutcome::LimitReached),
+            None => {}
+        }
+        let place = list.signers.len() as u32;
+        let key = last.key;
+        Ok(Some((first.key, CurrentSigner { place, key })))
     }
 
     /// Handle `Hello(tag)` from an authenticated device `caller`.
@@ -1623,19 +1696,29 @@ impl Shelf {
         cut_off: &mut CutOff,
     ) -> RegisterOutcome {
         if let Some(existing) = self.tags.get(&list.tag) {
-            if existing.account != list.account {
+            if !existing.is_same_space(&list) || existing.replaced_by.is_some() {
                 return RegisterOutcome::Refused;
             }
-            if existing.replaced_by.is_some() {
-                return RegisterOutcome::Refused;
+            if !existing.is_older_than(&list) {
+                return RegisterOutcome::Outdated(existing.list_number);
             }
-            if list.number <= existing.list_number {
-                return RegisterOutcome::Refused;
+            let mut new_keys: BTreeSet<ConnectionKey> = list.keys.iter().copied().collect();
+            if list.adds_only {
+                new_keys.extend(&existing.keys);
+                if new_keys.len() > limits.max_keys_per_space as usize {
+                    return RegisterOutcome::LimitReached;
+                }
             }
+            let active = self.accounts[&list.account].active_spaces;
+            if existing.retired && !new_keys.is_empty() && active >= limits.max_spaces {
+                return RegisterOutcome::LimitReached;
+            }
+            self.tags.get_mut(&list.tag).unwrap().signer_place = list.signers.len() as u32;
+            let existing = &self.tags[&list.tag];
             let space_id = existing.space_id;
             let was_retired = existing.retired;
 
-            if list.keys.is_empty() {
+            if new_keys.is_empty() {
                 if was_retired {
                     let tag_entry = self.tags.get_mut(&list.tag).unwrap();
                     tag_entry.list_number = list.number;
@@ -1668,11 +1751,7 @@ impl Shelf {
             }
 
             if was_retired {
-                if self.accounts[&list.account].active_spaces >= limits.max_spaces {
-                    return RegisterOutcome::LimitReached;
-                }
                 self.tidy_tag(list.tag, disk_ops);
-                let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
                 for &k in &new_keys {
                     self.inc_key_ref(k);
                 }
@@ -1690,7 +1769,6 @@ impl Shelf {
             }
 
             // Updating an active space tag in place (same tag, higher list_number, non-empty keys).
-            let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
             let has_new = self.update_tag_keys(list.tag, list.number, &new_keys, disk_ops, cut_off);
 
             // Intersect all superseded predecessor tags of this space with `new_keys` so removed
@@ -1728,6 +1806,8 @@ impl Shelf {
             let tag_entry = TagEntry {
                 space_id,
                 account: list.account,
+                chain: list.signers.first().map(|first| first.key),
+                signer_place: list.signers.len() as u32,
                 tag: list.tag,
                 list_number: list.number,
                 began_ms: now_ms,
@@ -1781,12 +1861,11 @@ impl Shelf {
         let Some(old_entry) = self.tags.get(&old_tag) else {
             return RegisterOutcome::Refused;
         };
-        if old_entry.account != list.account
-            || old_entry.retired
-            || old_entry.replaced_by.is_some()
-            || list.number <= old_entry.list_number
-        {
+        if !old_entry.is_same_space(&list) || old_entry.retired || old_entry.replaced_by.is_some() {
             return RegisterOutcome::Refused;
+        }
+        if !old_entry.is_older_than(&list) {
+            return RegisterOutcome::Outdated(old_entry.list_number);
         }
         // From now on, nobody can be added to the old name.
         if list.keys.iter().any(|key| !old_entry.keys.contains(key)) {
@@ -1807,6 +1886,8 @@ impl Shelf {
         let new_tag_entry = TagEntry {
             space_id,
             account: list.account,
+            chain: list.signers.first().map(|first| first.key),
+            signer_place: list.signers.len() as u32,
             tag: list.tag,
             list_number: list.number,
             began_ms: now_ms,
@@ -2504,7 +2585,7 @@ mod tests {
 
     use super::*;
     use crate::StreamId;
-    use crate::account::{AccountSecret, ConnectionSecret};
+    use crate::account::{AccountSecret, ConnectionSecret, NextSigner};
 
     fn addr(ip: [u8; 4]) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), 4433)
@@ -2530,6 +2611,123 @@ mod tests {
         let list = SpaceList::sign(&account, tag, 1, vec![ana, bob], None).unwrap();
         assert_eq!(shelf.register(list, 0).outcome, RegisterOutcome::Ok);
         (shelf, account, ana, bob, tag)
+    }
+
+    /// An owner does not know the connection of everybody yet.
+    #[test]
+    fn a_list_that_only_adds_takes_nobody_off() {
+        use RegisterOutcome::{Added, LimitReached, Ok};
+        let (mut shelf, account, ana, bob, tag) = setup_two_devices();
+        let (eva, next) = (key(30), SpaceTag([8; 32]));
+        let list = |tag, number, keys, before, adds_only| {
+            let id = account.public();
+            SpaceList::sign_as(id, vec![], &account, tag, number, keys, before, adds_only).unwrap()
+        };
+        let has = |shelf: &Shelf, key, tag| shelf.authorize_tag(key, tag).is_some();
+        let result = shelf.register(list(tag, 2, vec![ana, eva], None, true), 0);
+        assert_eq!(result.outcome, Added);
+        assert!(result.cut_off.is_empty());
+        assert!([ana, bob, eva].iter().all(|&key| has(&shelf, key, tag)));
+        // Nothing new for the server, also if nobody is in it.
+        let result = shelf.register(list(tag, 3, vec![], None, true), 0);
+        assert_eq!(result.outcome, Ok);
+        assert!([ana, bob, eva].iter().all(|&key| has(&shelf, key, tag)));
+
+        // All of them together count.
+        let most = AccountLimits {
+            max_keys_per_space: 3,
+            ..AccountLimits::default()
+        };
+        (shelf.set_account_limits(account.public(), most, 0)).unwrap();
+        let result = shelf.register(list(tag, 4, vec![key(40)], None, true), 0);
+        assert_eq!(result.outcome, LimitReached);
+        assert!(!has(&shelf, key(40), tag));
+
+        // For the next name only those count who are in the list, because somebody was removed.
+        let result = shelf.register(list(next, 5, vec![ana, eva], Some(tag), true), 0);
+        assert_eq!(result.outcome, Ok);
+        assert!(has(&shelf, eva, next) && !has(&shelf, bob, next));
+        // And whoever knows all can still take somebody off.
+        let result = shelf.register(list(next, 6, vec![ana], None, false), 0);
+        assert_eq!(result.outcome, Ok);
+        assert!(!has(&shelf, eva, next));
+        shelf.assert_invariants();
+    }
+
+    /// A space whose lists more than one key can sign, one after the other.
+    #[test]
+    fn a_key_that_was_replaced_signs_nothing_anymore() {
+        use RegisterOutcome::{Added, Ok, Refused};
+        let [account, first, second, third, fork] =
+            [1, 2, 3, 4, 5].map(|n| AccountSecret::from_seed([n; 32]));
+        let [ana, bob] = [11, 12].map(|n| ConnectionSecret::from_seed([n; 32]).public());
+        let chain = [
+            NextSigner::first(&account, first.public()),
+            NextSigner::after(&first, second.public()),
+            NextSigner::after(&second, third.public()),
+        ];
+        let [tag, next, other] = [21, 22, 23].map(|n| SpaceTag([n; 32]));
+        let mut shelf = Shelf::new(RegistrationPolicy::default());
+        let limits = AccountLimits::default();
+        (shelf.add_account(account.public(), None, limits, 1)).unwrap();
+        // With an even number, Bob is in it too.
+        let sign = |signers: &[NextSigner], secret: &AccountSecret, tag, number, before| {
+            let keys = match number % 2 {
+                0 => vec![ana, bob],
+                _ => vec![ana],
+            };
+            let (account, signers) = (account.public(), signers.to_vec());
+            SpaceList::sign_as(account, signers, secret, tag, number, keys, before, false).unwrap()
+        };
+        let says = |shelf: &mut Shelf, list| shelf.register(list, 2).outcome;
+
+        let list = sign(&chain[..1], &first, tag, 11, None);
+        assert_eq!(says(&mut shelf, list), Ok);
+        // The account pays for it, and has no other rights.
+        assert_eq!(
+            says(&mut shelf, sign(&[], &account, tag, 12, None)),
+            Refused
+        );
+        // Whoever had the first key wants to stay the last one.
+        let most = u64::MAX - 1;
+        let list = sign(&chain[..1], &first, tag, most, None);
+        assert_eq!(says(&mut shelf, list), Added);
+
+        // A list that the server refuses for another reason changes nothing.
+        let list = sign(&chain[..2], &second, next, 13, Some(other));
+        assert_eq!(says(&mut shelf, list), Refused);
+        let known = &shelf.accounts[&account.public()].record.signers;
+        assert_eq!(known[&first.public()].place, 1);
+
+        // The next key counts, whatever the number is, and for the next name too.
+        let result = shelf.register(sign(&chain[..2], &second, tag, 1, None), 2);
+        assert_eq!(result.outcome, Ok);
+        assert_eq!(result.cut_off.devices, [bob]);
+        let saved = |op: &DiskOp| matches!(op, DiskOp::PutAccount(it) if it.signers.len() == 1);
+        assert!(result.disk_ops.iter().any(saved));
+        let forked = [chain[0], NextSigner::after(&first, fork.public())];
+        for has_third in [false, true] {
+            if has_third {
+                let list = sign(&chain, &third, next, 1, Some(tag));
+                assert_eq!(says(&mut shelf, list), Ok);
+                let list = sign(&chain[..2], &second, next, most, None);
+                assert_eq!(says(&mut shelf, list), Refused);
+            }
+            for tag in [tag, next, other] {
+                let old = sign(&chain[..1], &first, tag, most, None);
+                let forked = sign(&forked, &fork, tag, most, None);
+                assert_eq!(says(&mut shelf, old), Refused);
+                assert_eq!(says(&mut shelf, forked), Refused);
+            }
+        }
+
+        // Another space of the same account has nothing to do with it.
+        let own = [NextSigner::first(&account, fork.public())];
+        assert_eq!(
+            says(&mut shelf, sign(&own, &fork, next, most, None)),
+            Refused
+        );
+        assert_eq!(says(&mut shelf, sign(&own, &fork, other, 1, None)), Ok);
     }
 
     #[test]

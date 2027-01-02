@@ -17,13 +17,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use frt_box::{
-    CONFIRM_EVERY_MS, CreateAccountOutcome, CreateAccountRequest, DoneOutcome, DoneRequest,
-    GetOutcome, GetRequest, HelloOutcome, HelloRequest, ListOutcome, ListRequest, MAX_GET_BYTES,
-    News, PutOutcome, PutRequest, RegisterOutcome, Request, Response, SpaceList, SpaceTag,
-    StreamId, StreamKind, StreamRef, first_confirm_ms, reconnect_pause_ms,
+    AccountKey, CONFIRM_EVERY_MS, CreateAccountOutcome, CreateAccountRequest, DoneOutcome,
+    DoneRequest, GetOutcome, GetRequest, HelloOutcome, HelloRequest, ListOutcome, ListRequest,
+    MAX_GET_BYTES, News, PutOutcome, PutRequest, RegisterOutcome, Request, Response, SpaceList,
+    SpaceTag, StreamId, StreamKind, StreamRef, first_confirm_ms, reconnect_pause_ms,
 };
 use frt_sync::crypto;
-use frt_sync::mail::{FromMail, Line, MailStock, ToMail, What};
+use frt_sync::mail::{FromMail, Line, MailStock, ToMail, What, knows_more};
 use frt_sync::server::ServerKey;
 use frt_sync::tx::Hash;
 
@@ -62,8 +62,8 @@ pub struct MailRules {
     pub probe_ms: u64,
     /// The store could not take a piece, so it gets it again after this time.
     pub later_ms: u64,
-    /// Whoever does not know all devices waits so long before it says who may use the server. Others
-    /// bring what it lacks long before that.
+    /// Whoever does not know all devices waits so long before it says who may use the server under the
+    /// next name. Others bring what it lacks long before that.
     pub lacks_ms: u64,
     /// The server had no room, or has refused something that may work later.
     pub full_ms: u64,
@@ -91,7 +91,7 @@ impl Default for MailRules {
             help_ms: (5 * SECOND_MS, 60 * SECOND_MS),
             probe_ms: 30 * SECOND_MS,
             later_ms: SECOND_MS,
-            lacks_ms: 10 * MINUTE_MS,
+            lacks_ms: 20 * MINUTE_MS,
             full_ms: 5 * MINUTE_MS,
             look_ms: 10 * MINUTE_MS,
             spreads: true,
@@ -155,7 +155,7 @@ struct Memory {
     position: u64,
     /// When the server has first heard of this name. Another time means that it has lost everything.
     began: u64,
-    /// The last members that this device has registered. Only if it has the account.
+    /// The last members that this device has registered. Only if it can sign.
     registered: Option<Hash>,
     /// The last entry of the log that this device had then. Everybody in that list gets what came
     /// after it.
@@ -165,8 +165,6 @@ struct Memory {
     /// The log after the first of these numbers and up to the second one has to come again, because a
     /// new device was not in the list when the others confirmed it.
     again: Option<(u64, u64)>,
-    /// Whether it has the account, once that is known.
-    has_account: Option<bool>,
     /// The number up to which the server has had each stream.
     there: BTreeMap<StreamRef, u64>,
 }
@@ -186,11 +184,6 @@ impl Memory {
         let (from, to) = self.again.unwrap_or_default();
         out.extend_from_slice(&from.to_le_bytes());
         out.extend_from_slice(&to.to_le_bytes());
-        out.push(match self.has_account {
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
-        });
         for (stream, number) in &self.there {
             // Pieces for a single device are not kept here.
             let kind = match stream.kind {
@@ -231,7 +224,6 @@ impl Memory {
             u64::from_le_bytes(take(input)?),
             u64::from_le_bytes(take(input)?),
         );
-        let [account] = take(input)?;
         let mut there = BTreeMap::new();
         while !input.is_empty() {
             let [kind] = take(input)?;
@@ -251,11 +243,6 @@ impl Memory {
             registered_log,
             is_unsure: is_unsure == 1,
             again: (from < to).then_some((from, to)),
-            has_account: match account {
-                1 => Some(false),
-                2 => Some(true),
-                _ => None,
-            },
             there,
         })
     }
@@ -307,8 +294,6 @@ enum Phase {
 /// Why a list is signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Signing {
-    /// Only to see whether this device can.
-    Trial,
     /// The server does not know the space by any of its names. This is the one with this place in the
     /// list.
     First(usize),
@@ -410,16 +395,37 @@ struct Space {
     probing: Option<(AskId, SpaceTag)>,
     /// How often it has known none of them.
     probed: u32,
-    /// No other list before this time, because this device does not know all others.
+    /// No list for the next name before this time, because this device does not know all others.
     knows_at: u64,
+    /// If the server does not know this device by then, it can register the space itself, see
+    /// [`MailStock::waits_hours`].
+    begins_at: u64,
+    /// The same if the server does not know the space, and others may know older names of it.
+    names_at: Option<u64>,
     /// No list before this time, because the server has refused one.
     sign_at: u64,
     /// The end of the log when the last list was signed.
     signed_log: u64,
+    /// That list does not have all devices of the space.
+    signed_lacks: bool,
+    /// While the log comes [again](Memory::again): the last and the first number where the server has
+    /// refused a piece, because this device has brought another one there, which begins later.
+    refused: Option<(u64, u64)>,
+    /// The last number that the store was asked for, in what goes out now.
+    loads_to: u64,
+    /// The store was asked for that after the log had to come again. What was on its way before does not
+    /// count for it.
+    is_again: bool,
+    /// The server has refused the key for a device, perhaps because that was not on the list yet.
+    lost_key: bool,
     /// See [`Memory::is_unsure`], before that list.
     was_unsure: bool,
-    /// The account of the last list that was signed.
-    account: Option<frt_box::AccountKey>,
+    /// The server has said that the last list has this number, so the next one needs a higher one.
+    above: u64,
+    /// The number of the last list.
+    number: u64,
+    /// The server has a list from somebody who knows more. This device has waited for what it lacks.
+    gave_way: bool,
     /// This device has asked for the account already.
     has_created: bool,
     /// The place of the name for the first list, or the last one if there are not so many. That is the
@@ -476,10 +482,19 @@ impl Space {
             probing: None,
             probed: 0,
             knows_at: 0,
+            begins_at: 0,
+            names_at: None,
             sign_at: 0,
             signed_log: 0,
+            signed_lacks: false,
+            refused: None,
+            loads_to: 0,
+            is_again: false,
+            lost_key: false,
             was_unsure: false,
-            account: None,
+            above: 0,
+            number: 0,
+            gave_way: false,
             has_created: false,
             first_at: usize::MAX,
             has_looked: false,
@@ -495,7 +510,8 @@ impl Space {
         (self.memory, self.saved) = (old.memory, old.saved);
         (self.told, self.shown) = (old.told, old.shown);
         (self.sign_at, self.full_until) = (old.sign_at, old.full_until);
-        self.knows_at = old.knows_at;
+        (self.knows_at, self.begins_at) = (old.knows_at, old.begins_at);
+        (self.names_at, self.lost_key) = (old.names_at, old.lost_key);
         self.state = ServerState {
             reachable: false,
             ..old.state
@@ -511,6 +527,10 @@ impl Space {
             if let Phase::Unknown(_) = self.phase {
                 self.phase = Phase::Unknown(now);
             }
+        }
+        if stock.members != self.stock.members {
+            // The server has refused the key or the list before this one, or would have.
+            (self.sign_at, self.gave_way) = (0, false);
         }
         self.log_gone &= stock.is_leaving;
         if stock.lines != self.stock.lines || stock.members != self.stock.members {
@@ -546,6 +566,11 @@ impl Space {
     fn use_tag(&mut self, tag: SpaceTag) {
         self.forget_jobs();
         if self.tag != Some(tag) {
+            if self.tag.is_some() {
+                // Another owner has registered this name, and was faster.
+                self.sign_at = 0;
+            }
+            (self.above, self.refused) = (0, None);
             self.tag = Some(tag);
             self.outgoing = Busy::Idle;
             self.help.clear();
@@ -556,7 +581,6 @@ impl Space {
         if self.memory.tag != Some(tag) {
             self.memory = Memory {
                 tag: Some(tag),
-                has_account: self.memory.has_account,
                 began: self.began,
                 ..Memory::default()
             };
@@ -574,13 +598,21 @@ impl Space {
     }
 
     fn welcome(&mut self, limits: frt_box::SpaceLimits, used_bytes: u64, began: u64) {
-        (self.unknowns, self.began) = (0, began);
+        (self.unknowns, self.began, self.names_at) = (0, began, None);
         if std::mem::take(&mut self.has_first) {
             self.sign_at = 0;
         }
         self.state.known = true;
         self.state.used_bytes = Some(used_bytes);
         self.max_piece = limits.max_piece_bytes as usize;
+    }
+
+    /// Under a name that is new to this device, whoever it lacks may be on the list already, and brings its
+    /// connection soon. It would not be on the list for the name after that.
+    fn wait_for_others(&mut self, tag: SpaceTag, until: u64) {
+        if self.memory.tag != Some(tag) && self.stock.lacks > 0 {
+            self.knows_at = until;
+        }
     }
 
     /// What is there, as the server says.
@@ -631,10 +663,32 @@ impl Space {
     /// The server has this piece of this device, or will never take it.
     fn put(&mut self, stream: StreamRef, number: u64) {
         self.has_looked = false;
+        let last = self.line(stream).map_or(u64::MAX, |line| line.last);
         let seen = self.seen.entry(stream).or_default();
-        *seen = number.max(*seen);
+        // What was seen can be newer than all that this device has. Then it did not count, and this does.
+        // Otherwise, the same piece would go out again and again.
+        *seen = if *seen > last {
+            number
+        } else {
+            number.max(*seen)
+        };
         let there = self.memory.there.entry(stream).or_default();
         *there = number.max(*there);
+    }
+
+    /// The server has the log up to here. If it has refused a longer piece before, it has the rest too: all
+    /// that could follow here is in the pieces that were there already.
+    fn came_again(&mut self, number: u64) {
+        if !self.is_again {
+            return;
+        }
+        let number = self
+            .refused
+            .take()
+            .map_or(number, |(last, _)| last.max(number));
+        if let Some((_, to)) = self.memory.again {
+            self.memory.again = (number < to).then_some((number, to));
+        }
     }
 
     /// The server does not know the space by this name anymore, or answers something else than was
@@ -672,9 +726,9 @@ impl Space {
         let Some(tag) = self.memory.tag else {
             return true;
         };
-        if self.memory.has_account == Some(true) && now >= self.sign_at.max(self.knows_at) {
+        if self.stock.can_sign && now >= self.sign_at {
             let is_other = self.memory.registered != Some(self.stock.members);
-            if tag != self.newest() || is_other {
+            if is_other || tag != self.newest() && now >= self.knows_at {
                 return true;
             }
         }
@@ -707,10 +761,6 @@ impl Space {
         to_box(self.stock.tags[0])
     }
 
-    fn may_have_account(&self) -> bool {
-        self.memory.has_account != Some(false)
-    }
-
     /// Whether the server knows the space by an older name only.
     fn is_behind(&self) -> bool {
         self.tag.is_some_and(|tag| tag != self.newest()) && !self.stock.is_leaving
@@ -725,11 +775,11 @@ impl Space {
         self.index.get(&stream).map(|&at| &self.stock.lines[at])
     }
 
-    /// Whether this device has to bring it, whatever the others do.
+    /// Whether this device sees to it that the server gets it.
     fn is_own(&self, line: &Line) -> bool {
         // Nobody can bring anything under the old name after the new list, so whoever registers that
         // one sees to it that nothing is missing.
-        let registers = self.is_behind() && self.memory.has_account == Some(true);
+        let registers = self.is_behind() && self.stock.can_sign;
         line.is_own || registers && matches!(line.what, What::Log(_) | What::Key(_))
     }
 
@@ -873,12 +923,15 @@ impl Space {
             if !self.is_missing(at) {
                 continue;
             }
-            if !self.is_own(line) {
-                // Only the home and whoever has the account know that somebody lacks a key.
-                if let What::Key(_) = line.what {
+            if !line.is_own {
+                let registers = self.is_own(line);
+                // Only the home and whoever signs know that somebody lacks a key.
+                if matches!(line.what, What::Key(_)) && !registers {
                     continue;
                 }
                 let when = self.help.get(&line.what).copied();
+                // All owners can sign, and wait for it. Usually the first one is enough.
+                let pause = || if registers { pause() / 10 } else { pause() };
                 let when = when.unwrap_or_else(|| now + pause());
                 help.insert(line.what, when);
                 if now < when {
@@ -900,11 +953,13 @@ impl Space {
 
     /// The server has taken a list for the name that it knows.
     fn members_registered(&mut self, members: Hash, has_new: bool) {
+        // Another owner may have put a device on the list, and knows less of the log than the home.
+        let is_home = self.log_line().is_some_and(|line| line.is_own);
         let (memory, log) = (&mut self.memory, self.signed_log);
-        if has_new || self.was_unsure {
-            let before = memory.again.map_or(memory.registered_log, |(from, _)| from);
-            let from = before.min(memory.registered_log);
-            memory.again = (from < log).then_some((from, log));
+        let is_other = memory.registered.is_some_and(|before| before != members);
+        let has_new = has_new || is_home && is_other;
+        let lost_key = std::mem::take(&mut self.lost_key);
+        if has_new || self.was_unsure || lost_key {
             // The server has refused keys for devices that it did not know.
             let is_key = |stream: &StreamRef| matches!(stream.kind, StreamKind::ForDevice(_));
             memory.there.retain(|stream, _| !is_key(stream));
@@ -914,8 +969,14 @@ impl Space {
                 self.outgoing = Busy::Idle;
             }
         }
+        if has_new || self.was_unsure {
+            let before = memory.again.map_or(memory.registered_log, |(from, _)| from);
+            let from = before.min(memory.registered_log);
+            memory.again = (from < log).then_some((from, log));
+            (self.refused, self.is_again) = (None, false);
+        }
         memory.registered = Some(members);
-        memory.registered_log = log;
+        memory.registered_log = if self.signed_lacks { 0 } else { log };
         memory.is_unsure = false;
     }
 
@@ -1088,7 +1149,8 @@ impl Mailbox {
         self.saves = saves;
         if !saves {
             for server in self.servers.values_mut() {
-                server.is_short = false;
+                // Its last message may still be on its way. Without this, nothing would ever happen on it again.
+                (server.is_short, server.is_closing) = (false, false);
                 if let Link::Away(_) = server.line
                     && server.failures == 0
                 {
@@ -1180,8 +1242,12 @@ impl Mailbox {
     }
 
     fn on_stock(&mut self, place: Place, stock: MailStock, now: u64) {
+        let begins_at = now + u64::from(stock.waits_hours) * 60 * MINUTE_MS;
         match self.spaces.get_mut(&place) {
             Some(space) if space.stock.server.is_same(&stock.server) => {
+                if stock.waits_hours != space.stock.waits_hours {
+                    space.begins_at = begins_at;
+                }
                 if stock.lacks > space.stock.lacks {
                     space.knows_at = now + self.rules.lacks_ms;
                 } else if stock.lacks == 0 {
@@ -1193,6 +1259,7 @@ impl Mailbox {
                 self.questions.retain(|_, (of, _)| *of != place);
                 self.asks.retain(|_, (_, of, _)| *of != place);
                 let mut space = Space::new(stock);
+                space.begins_at = begins_at;
                 if space.stock.lacks > 0 {
                     space.knows_at = now + self.rules.lacks_ms;
                 }
@@ -1240,11 +1307,15 @@ impl Mailbox {
             }
             // There is nothing, or nobody could take it. Without this, it would be asked forever.
             other => {
-                let last = (space.stock.lines.iter().find(|line| line.what == what))
-                    .map_or(after, |line| line.last);
+                if let What::Log(_) = what {
+                    let number = other.as_ref().map_or(after, |(number, _)| *number);
+                    space.came_again(number.max(after + 1));
+                }
+                // Not more than was asked for. Something else may have come meanwhile.
+                let end = space.loads_to;
                 space.put(
                     stream,
-                    other.map_or(last, |(number, _)| number.max(after + 1)),
+                    other.map_or(end, |(number, _)| number.max(after + 1)),
                 );
             }
         }
@@ -1298,17 +1369,16 @@ impl Mailbox {
             Ok(Request::Register(list)) => Some(list),
             _ => None,
         });
-        space.memory.has_account = Some(list.is_some());
-        let Some(list) = list.filter(|_| why != Signing::Trial) else {
-            space.phase = back;
-            return;
+        let Some(list) = list else {
+            // Somebody has given this person something that is not the key.
+            return space.cannot_sign(now + self.rules.full_ms, back);
         };
         if let Signing::Members(_) = why {
             space.was_unsure = space.memory.is_unsure;
             space.memory.is_unsure = true;
         }
-        space.account = Some(list.account);
         space.phase = Phase::Registering(why);
+        space.number = list.number;
         self.register(place, list);
     }
 
@@ -1366,7 +1436,7 @@ impl Mailbox {
             Kind::Incoming => self.on_got(place, ask, response, now),
             Kind::Outgoing => self.on_put(place, ask, response, now),
             Kind::Done => self.on_done(place, ask, response, now),
-            Kind::Probe => self.on_probe(place, ask, response),
+            Kind::Probe => self.on_probe(place, ask, response, now),
         }
         self.go_on(now)
     }
@@ -1388,6 +1458,10 @@ impl Mailbox {
                     (space.tag, space.state.known) = (None, false);
                     space.index_lines();
                     space.unknowns += 1;
+                    if space.stock.lacks_names {
+                        // Whoever knows the oldest name registers that one, now that all see the same.
+                        (space.names_at).get_or_insert(now + rules.lacks_ms);
+                    }
                     space.phase = unknown;
                 }
             }
@@ -1405,6 +1479,7 @@ impl Mailbox {
                     return;
                 };
                 space.welcome(limits, used_bytes, began_ms);
+                space.wait_for_others(tag, now + rules.lacks_ms);
                 space.use_tag(tag);
             }
             (Phase::Listing, Response::List(ListOutcome::Streams { position, streams })) => {
@@ -1420,11 +1495,33 @@ impl Mailbox {
                 }
                 RegisterOutcome::LimitReached => space.cannot_sign(now + rules.full_ms, unknown),
                 RegisterOutcome::Unlisted => {
-                    // Another computer of the account did not know of a device yet, and has taken it
+                    // Another computer that signs did not know of a device yet, and has taken it
                     // off the list. So its key was refused, and nobody would bring it anymore.
                     (space.memory.registered, space.memory.is_unsure) = (None, true);
                     space.begin_again(now, rules);
                 }
+                // Whoever it was may know of more devices, and this one will hear of them soon.
+                RegisterOutcome::Outdated(last)
+                    if knows_more(last, space.number) && !space.gave_way =>
+                {
+                    (space.above, space.gave_way) = (0, true);
+                    space.cannot_sign(now + rules.lacks_ms, unknown);
+                }
+                // Once more with a higher number. A server could say that forever.
+                RegisterOutcome::Outdated(last) => match space.above {
+                    0 => {
+                        space.above = last;
+                        // As below, an epoch may have begun meanwhile.
+                        space.phase = match why {
+                            Signing::First(_) => Phase::Unknown(now),
+                            _ => Phase::Signing(why),
+                        };
+                    }
+                    _ => {
+                        space.above = 0;
+                        space.cannot_sign(now + rules.full_ms, unknown);
+                    }
+                },
                 // Whoever has an account from the operator has it already.
                 RegisterOutcome::Refused => match why {
                     Signing::First(_) if !space.has_created => {
@@ -1437,6 +1534,9 @@ impl Mailbox {
                         space.first_at = at - 1;
                         space.phase = Phase::New;
                     }
+                    // Another owner has done it, or had a key long enough to spoil it. The server deletes
+                    // the rest by itself.
+                    Signing::Empty => self.forget(place),
                     _ => space.cannot_sign(now + rules.full_ms, unknown),
                 },
             },
@@ -1462,9 +1562,8 @@ impl Mailbox {
         let Some(space) = self.spaces.get_mut(&place) else {
             return;
         };
-        space.sign_at = 0;
+        (space.sign_at, space.above, space.gave_way) = (0, 0, false);
         match why {
-            Signing::Trial => {}
             Signing::Members(members) => {
                 space.members_registered(members, has_new);
                 space.phase = Phase::Open;
@@ -1562,8 +1661,14 @@ impl Mailbox {
             // a new list has come. Then nothing more can be done under the old name.
             Response::Put(PutOutcome::Ok | PutOutcome::Refused | PutOutcome::TooLarge) => {
                 space.put(stream(tag, what), number);
-                if let (What::Log(_), Some((_, to))) = (what, space.memory.again) {
-                    space.memory.again = (number < to).then_some((number, to));
+                match (what, response) {
+                    (What::Log(_), Response::Put(PutOutcome::Refused)) if space.is_again => {
+                        let last = space.refused.map_or(number, |(last, _)| last);
+                        space.refused = Some((last, number));
+                    }
+                    (What::Log(_), _) => space.came_again(number),
+                    (What::Key(_), Response::Put(PutOutcome::Refused)) => space.lost_key = true,
+                    _ => {}
                 }
             }
             Response::Put(PutOutcome::Full | PutOutcome::RateLimited) => {
@@ -1595,7 +1700,8 @@ impl Mailbox {
         }
     }
 
-    fn on_probe(&mut self, place: Place, ask: AskId, response: Response) {
+    fn on_probe(&mut self, place: Place, ask: AskId, response: Response, now: u64) {
+        let lacks_ms = self.rules.lacks_ms;
         let Some(space) = self.spaces.get_mut(&place) else {
             return;
         };
@@ -1612,6 +1718,7 @@ impl Mailbox {
                 space.welcome(limits, used_bytes, began_ms);
                 // The store may be signing a list for the old name.
                 space.waits = Busy::Idle;
+                space.wait_for_others(tag, now + lacks_ms);
                 space.use_tag(tag);
             }
             _ if space.probes.is_empty() => space.probed += 1,
@@ -1681,7 +1788,7 @@ impl Mailbox {
     fn times_of(&self, space: &Space, times: &mut Vec<u64>) {
         match space.phase {
             Phase::Paused(at) => times.push(at),
-            Phase::Unknown(at) => times.extend([at, space.sign_at]),
+            Phase::Unknown(at) => times.extend([at, space.sign_at, space.names_at.unwrap_or(0)]),
             Phase::Open => {
                 times.extend([space.confirm_at, space.sign_at, space.probe_at]);
                 times.push(space.knows_at);
@@ -1852,7 +1959,10 @@ impl Mailbox {
                     self.forget_if_open(place, now);
                     return false;
                 }
-                if space.may_have_account() && now >= space.sign_at {
+                // Whoever was there before knows better what the server has.
+                let is_late = space.memory.tag.is_none() && now < space.begins_at
+                    || space.names_at.is_some_and(|at| now < at);
+                if space.stock.can_sign && !is_late && now >= space.sign_at {
                     let at = (space.stock.tags.len() - 1).min(space.first_at);
                     return self.sign(place, Signing::First(at), now);
                 }
@@ -1876,12 +1986,8 @@ impl Mailbox {
                 true
             }
             Phase::Creating(_) => {
-                let Some(account) = space.account else {
-                    space.phase = Phase::New;
-                    return true;
-                };
                 let request = Request::CreateAccount(CreateAccountRequest {
-                    account_key: account,
+                    account_key: AccountKey(space.stock.server.account),
                     contact: None,
                 });
                 self.ask_phase(place, server, request)
@@ -1909,7 +2015,7 @@ impl Mailbox {
             space.use_tag(tag);
             return true;
         }
-        let can_sign = space.may_have_account() && now >= space.sign_at;
+        let can_sign = space.stock.can_sign && now >= space.sign_at;
         let is_done = !space.has_own_out() && matches!(space.outgoing, Busy::Idle);
         if space.stock.is_leaving {
             // Everything was fetched and confirmed, and the entry that removes the server is there.
@@ -1917,29 +2023,24 @@ impl Mailbox {
             if !has_all || !is_done {
                 return false;
             }
-            return match space.memory.has_account {
+            let tag = space.tag.expect("the phase is open");
+            return match space.stock.can_sign {
                 // The last own piece has to be confirmed too, or it stays there.
-                Some(false) if !space.has_looked => {
-                    let tag = space.tag.expect("the phase is open");
+                false if !space.has_looked => {
                     space.use_tag(tag);
                     true
                 }
-                Some(false) => self.forget_if_open(place, now),
-                None => can_sign && self.sign(place, Signing::Trial, now),
-                Some(true) if space.log_gone => can_sign && self.sign(place, Signing::Empty, now),
-                Some(true) if now >= space.probe_at => {
+                false => self.forget_if_open(place, now),
+                true if space.log_gone => can_sign && self.sign(place, Signing::Empty, now),
+                true if now >= space.probe_at => {
                     space.probe_at = now + rules.look_ms;
-                    let tag = space.tag.expect("the phase is open");
                     space.use_tag(tag);
                     true
                 }
-                Some(true) => false,
+                true => false,
             };
         }
         if space.is_behind() {
-            if space.memory.has_account.is_none() && can_sign {
-                return self.sign(place, Signing::Trial, now);
-            }
             // From then on, nothing more can be fetched under this name.
             if !space.can_leave_tag() || space.probing.is_some() {
                 return false;
@@ -1957,22 +2058,21 @@ impl Mailbox {
                 space.probing = Some((ask, tag));
                 return false;
             }
-            let has_account = space.memory.has_account == Some(true);
             // Another device has not done it yet.
             let knows_all = now >= space.knows_at;
             // Who is not in the list for this name would never hear of the next one.
             let members = space.stock.members;
-            if has_account && can_sign && knows_all && space.memory.registered != Some(members) {
+            if can_sign && space.memory.registered != Some(members) {
                 return self.sign(place, Signing::Members(members), now);
             }
-            if has_account && can_sign && is_done && space.probed > 0 && knows_all {
+            if can_sign && is_done && space.probed > 0 && knows_all {
                 return self.sign(place, Signing::Next, now);
             }
             return false;
         }
         let members = space.stock.members;
         // Something that is still to be fetched can have another member in it.
-        let is_new = space.memory.registered != Some(members) && now >= space.knows_at;
+        let is_new = space.memory.registered != Some(members);
         if can_sign && is_new && space.can_leave_tag() {
             return self.sign(place, Signing::Members(members), now);
         }
@@ -2007,18 +2107,16 @@ impl Mailbox {
                     return false;
                 }
             },
-            Signing::Trial | Signing::Members(_) | Signing::Empty => {
-                (current.unwrap_or(space.newest()), None)
-            }
+            Signing::Members(_) | Signing::Empty => (current.unwrap_or(space.newest()), None),
         };
         space.phase = Phase::Signing(why);
         // Whoever is not in this list although it is a member may lack any part of the log.
-        space.signed_log = match space.stock.lacks {
-            0 => space.log_line().map_or(0, |line| line.last),
-            _ => 0,
-        };
+        space.signed_log = space.log_line().map_or(0, |line| line.last);
+        space.signed_lacks = space.stock.lacks > 0;
+        let above = space.above;
         let id = self.question(place, Kind::Phase, |id| FromMail::Sign {
             id,
+            above,
             tag: from_box(tag),
             replaces: replaces.map(from_box),
             is_empty: why == Signing::Empty,
@@ -2099,12 +2197,23 @@ impl Mailbox {
         if !self.open.contains(&place.database) {
             return self.want(place.database, now);
         }
+        let space = self.spaces.get_mut(&place).expect("just seen");
+        let up_to = match (what, space.memory.again, space.refused) {
+            // Only what comes before the piece that is there.
+            (What::Log(_), Some(_), Some((_, first))) => first - 1,
+            _ => u64::MAX,
+        };
+        let end = space.stock.lines.iter().find(|line| line.what == what);
+        let end = end.map_or(after, |line| line.last).min(up_to);
         let id = self.question(place, Kind::Outgoing, |id| FromMail::Load {
             id,
             what,
             after,
+            up_to,
         });
         let space = self.spaces.get_mut(&place).expect("just seen");
+        space.loads_to = end;
+        space.is_again = space.memory.again.is_some();
         space.outgoing = Busy::Store(id, (what, after));
     }
 

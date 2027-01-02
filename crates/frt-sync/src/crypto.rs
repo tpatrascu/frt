@@ -20,7 +20,11 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use hpke::aead::ChaCha20Poly1305 as HpkeAead;
 use hpke::kdf::HkdfSha256 as HpkeKdf;
 use hpke::kem::X25519HkdfSha256 as HpkeKem;
-use hpke::{Deserializable, OpModeR, OpModeS, Serializable, single_shot_open, single_shot_seal};
+use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
+use hpke::{
+    Deserializable, OpModeR, OpModeS, Serializable, single_shot_open, single_shot_seal,
+    single_shot_seal_with_rng,
+};
 use x25519_dalek::{PublicKey as X25519DalekPublic, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -331,6 +335,30 @@ impl PersonSecret {
     }
 }
 
+impl PersonKey {
+    /// The same key for encryption. What is encrypted for it says what it is for, as everything that is
+    /// signed does, so neither can be taken for the other.
+    pub fn x25519(&self) -> Result<X25519Public, CryptoError> {
+        let public = validate_ed25519_public(&self.0)?;
+        Ok(X25519Public(public.to_montgomery().to_bytes()))
+    }
+}
+
+impl PersonSecret {
+    /// Open what somebody has encrypted for [`PersonKey::x25519`].
+    pub(crate) fn hpke_open(
+        &self,
+        enc_key: &[u8; 32],
+        info: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let mut secret = SigningKey::from_bytes(&self.seed).to_scalar_bytes();
+        let opened = hpke_open_raw(&secret, enc_key, info, &[], ciphertext);
+        secret.zeroize();
+        opened
+    }
+}
+
 /// Device secret keys: Ed25519 signing key + X25519 key-agreement key. Zeroized on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct DeviceSecret {
@@ -612,6 +640,59 @@ pub fn hpke_seal_raw(
         .try_into()
         .map_err(|_| CryptoError::HpkeFailed)?;
     Ok((enc_bytes, ct))
+}
+
+/// Numbers that follow from a secret.
+struct Derived(blake3::OutputReader);
+
+impl TryRng for Derived {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        let mut bytes = [0; 4];
+        self.0.fill(&mut bytes);
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        let mut bytes = [0; 8];
+        self.0.fill(&mut bytes);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), Infallible> {
+        self.0.fill(out);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for Derived {}
+
+/// The same as [`hpke_seal_raw`], but always with the same result. `numbers` have to follow from the
+/// contents, which nobody can guess, and from everything else that is given here. So the same ones never
+/// stand for something else.
+pub(crate) fn hpke_seal_repeatably(
+    recipient_x25519: X25519Public,
+    info: &[u8],
+    plaintext: &[u8],
+    numbers: blake3::OutputReader,
+) -> Result<([u8; 32], Vec<u8>), CryptoError> {
+    validate_x25519_public(recipient_x25519)?;
+    let pk = <HpkeKem as hpke::Kem>::PublicKey::from_bytes(&recipient_x25519.0)
+        .map_err(|_| CryptoError::InvalidKey)?;
+    let mode = OpModeS::Base;
+    let mut numbers = Derived(numbers);
+    let (enc, sealed) = single_shot_seal_with_rng::<HpkeAead, HpkeKdf, HpkeKem>(
+        &mode,
+        &pk,
+        info,
+        plaintext,
+        &[],
+        &mut numbers,
+    )
+    .map_err(|_| CryptoError::HpkeFailed)?;
+    let enc = enc.to_bytes().as_slice().try_into();
+    Ok((enc.map_err(|_| CryptoError::HpkeFailed)?, sealed))
 }
 
 /// Single-shot HPKE open (`DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, `ChaCha20Poly1305`).

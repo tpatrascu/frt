@@ -266,7 +266,7 @@ How it behaves is now in the [specification](../specs/frt_server.md#41-how-devic
 
 ### Decided while building (C)
 
-- **The key of the account is in the log,** sealed for the person who has entered the server. So each of their computers can sign lists, and nobody else can. **This means:** if another owner removes somebody, the new list waits until one of these computers is on. Until then, new changes are exchanged only directly.
+- **The key of the account was in the log,** sealed for the person who had entered the server. Only their computers could sign lists. This has changed, see [below](#every-owner-can-sign-2027-01-02).
 - **Everything under the old name is fetched before a device uses the new one.** If the server does not know the space, the first list is for the oldest name that the store still has, up to seven before the current one. So whoever has missed several keys gets all of them, also after the server has lost everything.
 - **New rule in the server:** it closes an old name only if everybody on the new list was on the old one (`Unlisted`). Otherwise, two computers of the same person could throw a new device off: the one that did not know it yet sent its older list directly before the name was closed. No device can rule that out alone.
 - **A new device on the list gets again what all others had already confirmed.** The server had deleted that.
@@ -274,7 +274,7 @@ How it behaves is now in the [specification](../specs/frt_server.md#41-how-devic
 - **A list needs the own connection first.** A list without any device deletes the space on the server. The end-to-end tests found this, the random runs could not.
 - **A server that has lost everything** is noticed by the time since which it knows the space. Comparing positions was not enough, because other devices may have filled it again.
 - **Answers that do not fit together** make a device ask again once, and then more and more rarely. Before, a hostile server could keep it busy without a pause.
-- **The number of a list is the time of the computer that signs it.** If a clock was ahead, later lists are refused until the time has caught up.
+- **The number of a list was the time of the computer that signs it.** If a clock was ahead, later lists were refused until the time had caught up. This has changed too, see [below](#every-owner-can-sign-2027-01-02).
 - **Only one server per space.** To change it, remove the first one and enter the other one afterwards. Entering the same server again only changes its addresses. Moving in one step is part of O4.
 
 ### Exit check (C)
@@ -335,6 +335,10 @@ Before, the runs excused devices that lag behind if the server had lost everythi
 | `frt-store`, `a_receiver_that_never_reads_is_limited` and `hostile.rs` | As described in [B2](#exit-check-b2). `hostile.rs` passes if its tests run one after the other |
 | `frt-broker`, `another_device_of_a_person_gets_all_their_spaces` | 2 of 8 rounds failed, and 1 of 8 without this phase |
 | `frt-broker`, `b1.rs`, `b2.rs`, `store_sandbox.rs`, and `invitations_that_are_not_valid_get_the_same_answer` | Failed once or twice because of a time limit, with the build folder on a network drive. On a local disk, `b1.rs` and `b2.rs` pass 4 of 4 times, `store_sandbox.rs` 8 of 8, and the last one 56 of 56 |
+| `frt-broker`, `memory_pressure_ends_the_apps_that_were_hidden_longest` | Timed out once next to two other programs. Alone, 2 of 2 pass |
+| `frt-server`, `crash_200_kills.rs` | Once, one line was left in the log of connections that should have been deleted, next to another program. Alone, 2 of 2 pass |
+| `frt-net`, `messages_arrive_complete_and_in_order_or_not_at_all` | Failed when several programs ran at the same time. Alone, 3 of 3 pass |
+| `frt-store`, `many_large_snapshots_arrive_at_once` | 1 of 5 failed, also alone. Not compared with `main` |
 | `frt-cli`, `the_broker_starts_a_new_app_with_exactly_its_needs` | Fails in a worktree inside the main folder, because `cargo` then takes the new app for a part of the outer workspace. Passes elsewhere |
 
 ### After the rebase on main (2027-01-02)
@@ -342,18 +346,98 @@ Before, the runs excused devices that lag behind if the server had lost everythi
 - **The home remembers lost entries also because of the mailbox.** On `main`, it now saves who has shown that its log was longer. What a mailbox shows is kept there too, under the key of the home itself, so it still counts after a restart, for at most 7 days. Before, it was forgotten with the session.
 - **Found by 2 of 3,000 new random runs:**
   - **A gap in the log on a server that had lost everything.** A computer that signs lists repeated the log for a new device from the last list on, although nobody had brought what is before that yet. The server then seemed to have all of it, and a device that was off never got the middle part. Now it begins with what the server lacks. This mistake was in phase C from the start.
-  - **The known limit of 10 minutes** (see below): a device whose connection nobody has brought in time. The runs now know it. They let such a device meet somebody, and only then compare.
+  - **The known limit of then 10 minutes** (see below): a device whose connection nobody has brought in time. The runs now know it. They let such a device meet somebody, and only then compare.
+
+### Every owner can sign (2027-01-02)
+
+Decided by the user: every owner can sign the list of devices, and the key for it is replaced by itself when somebody is no longer an owner. How it works is in the [specification](../specs/frt_server.md#41-how-devices-use-it).
+
+- **In the log:** `SetServer` has the public key of the account, the first key that signs, and a copy of it for each owner. The new decision `SetSigners` adds copies, or replaces the key. Only an owner can make it. It counts only if it names the key that signs now, so if two owners do it at the same time, the first one wins.
+- **Who does it:** the store finds out that a copy is missing or that somebody has one too many, and asks the broker. The broker makes the key and decides in the name of the person. The home, or the device whose decision was the reason, does it at once. Others wait for one to two minutes.
+- **On the server:** it remembers for each first key which one signs now, also after a space is deleted. It refuses all earlier ones, and any other key that claims the same place.
+- **Nobody keeps the secret key of the account.** In an entry of the log there is only the public one.
+- **The names on the server also depend on the first key.** So a server that is entered again starts with names that nobody has used or spoiled.
+
+**Found while building it:**
+
+- **A device could bring the same piece without an end,** about 25 times per second. This mistake was in phase C from the start. If an owner removes somebody while the home is off, what they write next cannot be used yet. Every other device then had less of this owner than the server, and took that for something that nobody can believe. So it brought its own older part, and did so again after each answer. A member could also have caused it on purpose. Now it is brought once. The random runs had passed all the time, because nobody had counted. Now they fail if a computer brings a piece more than 40 times.
+- **A new device could miss an entry of the log.** This was in phase C from the start too. When a device joins, whoever signs brings the log again from the last list on, in longer pieces. If a shorter piece with the same last number was still there, the server refused the longer one, and that counted as if it had everything. Now the device brings what comes before the piece that is there, and a store keeps a part of the log that comes too early until it has what is before it.
+- **An owner who had just joined registered the space at once.** They only know the current name. If the server had it under the one before, that name was never closed, and if part of the log was not there yet, devices that were off never got it. Now they wait for the others, for at most a day.
+- **Several owners could throw each other's new devices off the list.** An owner who was off signed the list that they knew, with the time as its number, so it replaced a better one. If the space had a new name by then, the new device could no longer get its key. Now the number begins with the last number of the log that the signer has. If the server already has a list from somebody who knows more, the others wait until they know as much, for at most 20 minutes.
+- **The same could happen when somebody finds the new name of a space.** They signed at once, although they did not have all connections yet, and whoever they lacked was on the list already. At first I let them wait for these connections for 20 minutes. But a new owner may never get the connection of somebody, if everybody else has fetched it before, and then they threw this device off after all. Now a list says if its signer lacks somebody, and the server takes nobody off it. Only for the next name of the space do they still wait.
+- **An entry that came while the log was repeated for a new device could get lost.** This was a mistake in the fix above. If there was nothing more to repeat, the device noted that the server had all of its log, also an entry that had just come. Now it only counts what it has asked its store for.
+- **A removal could get lost, and with it everything that this owner did later.** This was in phase C from the start. If an owner who is not the home made another decision only milliseconds before the removal, both could be in one piece that reached the home before the new key. The home took the first decision, had to stop at the removal, and confirmed the piece. Nobody brought it again until somebody met the home. Now the home leaves such a piece until the key is there.
+- **Three more ways in which a new device could miss something,** each of them rare:
+  - A piece that was on its way when the server took the new list counted as the whole log. Now only what is loaded after the list counts.
+  - The server refuses a key for a device that it does not know yet. If another owner then put this device on the list, the key was never brought again.
+  - If another owner puts a device on the list, they may know less of the log than the home. Now the home repeats the log in this case too.
+- **Two owners who tell the server about the space at the same moment** could leave the old name open. Then the devices that were off never found the new key there, and its pieces stayed until the server deletes them by itself. It happened in two ways. If one of them removed somebody just then, they went on with the new name instead of the old one. And an owner who had joined after a removal only knew the current name, so if the server was new or had lost everything, they registered that one while another registered the older one. Now the first always begins with the oldest name, and the second leaves it to others for 20 minutes.
+- **A device could stop talking to the server when it was plugged in.** This was in phase C from the start. On battery, a device ends its connection after a last message. If saving energy ended while this message was on its way, the connection stayed open, and nothing ever happened on it again until the server or the network ended it.
+- **Whoever enters the server gives the key to all owners in the same entry.** At first, that was a second decision. If the computer went off in between, nobody else could tell the server anything.
+
+**Checks with the finished code.** Random runs of the mailbox do not use fdb. Everything else ran with fdb `f25365a`, if nothing else is said:
+
+| Check | Result |
+| --- | --- |
+| `crates/frt-broker/tests/mailbox.rs`, with real brokers, stores and a real server. New: another owner removes somebody while the one who entered the server is off, and whoever is no longer an owner cannot sign with the next key | 7 of 7 pass |
+| Random runs: `--test mailbox`, 16,200 | Pass |
+| The 25 random runs that had failed while building this | Pass |
+| `--store memory`: `--test net`, 1,000, `--test world`, 2,000, `--test old-copies`, 500 | Pass |
+| `--test net --store fdb`, 32 | Pass |
+| All tests of `frt-box`, `frt-net`, `frt-sync`, `frt-server`, `frt-store`, `frt-broker`, `frt-sim`, `frt-test` and `frt-app-schema` | Pass, except for the unstable ones in the [table above](#exit-check-c) |
+| Tests of `frt-app`, `frt-ipc`, `frt-package` and `frt-shell` without `remote.rs` and `scrolling.rs`, with the fdb from before | Pass |
+| These two, the tests of `frt-ui`, `frt-launch` and `frt-escape`, and the long ones of `frt-cli` | Not run again after the last changes. Nothing was changed in these crates |
+| `cargo fmt`, `cargo clippy -D warnings`, `cargo tree` for `frt-sync` and `frt-store` | Pass, and both still without `frt-box` |
+
+**Planted mistakes,** each alone in a copy. Each had the same 400 random runs, and the tests of `frt-box` and of the mailbox in `frt-net` and `frt-sync`:
+
+| Mistake | Random runs that failed, of 400 | Tests that failed |
+| --- | --- | --- |
+| None | 0 | 0 |
+| The server takes a list that is signed with a key that was replaced | 4 | 3 |
+| The server does not check whether each key was signed by the one before | 0 | 1 |
+| A list with an old key counts if its number is higher | 0 | 1 |
+| A second replacement of the same key counts too | 5 | 1 |
+| The key is never replaced | 87 | 1 |
+| Only the first computer that could replace the key does it | 26 | 1 |
+| The server does not hear of the new key until the members change | 28 | 1 |
+| After "the number is too low", the next number is not higher | 157 | 3 |
+| What is newer than all that a device has is brought again without an end | 3 | 1, which never ends |
+| A part of the log that the server refuses counts as if it had everything | 0 | 3 |
+| An owner who has just joined registers the space at once | 0 | 1 |
+| The number of a list does not depend on the log | 0 | 1 |
+| Whoever finds the next name of a space does not wait for missing connections | 0 | 1 |
+| A part of the log that comes too early is thrown away | 0 | 1 |
+| After "the number is too low", the first list goes on with the same name | 0 | 1 |
+| Whoever lacks older names registers the current one at once | 0 | 1 |
+| A connection that is about to end stays like that when saving energy ends | 0 | 1 |
+| What comes while the log is repeated counts as brought | 0 | 1 |
+| The home confirms a removal without its key | 0 | 1 |
+| A piece that was on its way counts as the repeated log | 0 | 1 |
+| Keys that the server has refused are not brought again | 0 | 1 |
+| The home does not repeat the log if another owner has added the device | 0 | 1 |
+| Whoever lacks a connection takes that device off the list | 0 | 4 |
+
+400 random runs do not find 16 of the 23. Two of these need somebody who forges a signature or sends an old list. The other 14 had really been in the code. They came to light only among several thousand runs, and then got a test each.
 
 ### For the next phases (C)
 
 - **Open:** the long random runs: 20,000 of `--test mailbox`, which phase F asks for, and those of `--test net`. The user decides when they run.
+- **Not about the server, and the same on `main`:** in rare runs of `--test net`, devices that were removed and the others keep waking each other for hours. `--seed 27014001` starts 3,941 stores for 32 changes. The median of 300 other runs is 38. Nobody has looked for the cause yet.
 - **D:** names and TCP in the addresses of a server. The devices only use IP addresses so far. A code that has only a name is accepted, but the server is then never reachable.
 - **F:** the other planted mistakes, and a hostile server against real stores. So far, only one test of the state machine has answers that make no sense.
 - **Before teams share a server:** 1,000 real devices with this code. The end-to-end tests have at most three. That only one of many brings a piece is tested with 300 devices in the state machine.
 - **Who still has to meet somebody:**
   - A device that was off for more than seven changes of the key, if the server was new or has lost its data meanwhile.
-  - A device whose connection nobody has brought within 10 minutes. The list is then signed without it.
+  - A device whose connection nobody has brought within 20 minutes, if somebody was removed meanwhile. The list for the next name of the space is then signed without it.
   - A new device that lacks part of the log, because the owner who invited it was behind.
   - A new device does not get names and connections again that changed before it was on the list.
 - **For U2:** the used storage is only as new as the last connection, and the last contact is forgotten when the broker starts again.
-- **A computer with the account that was removed from the space** asks with refused lists every 15 minutes, until the server is removed.
+- **A computer of an owner that was removed from the space** asks with refused lists every 15 minutes, until the server is removed.
+- **Limits of the key that all owners have:**
+  - A former owner can sign until the new key is at the server, and again after the server has lost everything, until somebody has told it. If they are faster, they can close the name of the space or take everybody off the list. Then an owner removes the server and enters it again.
+  - Only 32 owners get the key, and it can be replaced 63 times. After that, the server has to be removed and entered again.
+  - If the only person who has the key is removed before anybody else has got it, nobody can tell the server anything. The same way helps. What is under the old names is deleted after 30 days.
+  - Whoever has the code of the server from its operator has the secret key of the account too. They can use up what the account may store, but cannot sign for a space that the server knows.
+  - If only owners who have just joined are on, the server helps a new space name or a new device only after up to a day. Until then, devices exchange everything directly.
+  - Each time a server is entered again, it has to remember one more first key, at most 1,024 for an account.

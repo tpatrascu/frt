@@ -463,6 +463,7 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
         stopped: state.stopped.map(|stop| format!("{stop:?}")),
         server: state.server.map(|used| ServerRecord {
             key: used.server.key.0,
+            entry: used.server.encode(),
             addresses: used.server.addresses,
             leaving: used.is_leaving,
         }),

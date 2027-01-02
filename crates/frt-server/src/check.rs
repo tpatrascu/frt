@@ -106,7 +106,7 @@ async fn calls(
     {
         RegisterOutcome::Ok | RegisterOutcome::Added => done("registered a space"),
         // The second is only for lists with another name before them.
-        RegisterOutcome::Refused | RegisterOutcome::Unlisted => {
+        RegisterOutcome::Refused | RegisterOutcome::Unlisted | RegisterOutcome::Outdated(_) => {
             return Err(
                 "the server does not accept the account. Was it removed, or is another check \
                  running?"

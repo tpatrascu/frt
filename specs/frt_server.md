@@ -70,17 +70,28 @@ An owner enters the code that the server shows. That makes an entry in the log w
 - **A position is confirmed only when everything up to it is saved,** or can never be used. A contact or name of somebody who is not in the log yet waits until the entry is there.
 - **If the server has lost everything,** the devices notice it, because it says since when it knows the space. They bring what they have.
 
-**Who may use it** is a signed list. Only the computers of the person who has entered the server can sign it, because the key of the account is sealed for this person in the entry. If a device joins, one of them registers a new list, and brings again what was confirmed before the new device was on it.
+**Who may use it** is a signed list. Every owner can sign it, on each of their computers. If a device joins, one of them registers a new list, and brings again what was confirmed before the new device was on it.
+
+**All owners sign with the same key.** It is in the entry of the server, once for each owner, and only they can open it. Whoever enters the server makes it for all who are owners then, and the account at the server signs it. Nobody needs the secret key of the account after that, and nobody keeps it.
+
+- **A new owner gets the key by itself.** One of the computers that have it adds a copy to the log.
+- **If somebody is no longer an owner, the key is replaced by itself.** A computer of another owner makes a new one, signs it with the one before, and gives it to those who are owners now. The first one that can does it at once, and the others only if nothing has happened after one to two minutes.
+- **The server refuses a key that was replaced,** for as long as it has the account. Each list shows the whole chain of keys, starting with the one that the account has signed. The list with the newest key counts, whatever its number is.
+- **An owner who has just joined leaves the first list to others.** If the server does not know their device yet, they cannot know under which name it has the space, or what it still lacks. So the device waits until somebody else puts it on the list, for at most a day after it has joined. If the server does not know the space at all, for example because it has lost everything, a device that joined after a removal waits for 20 minutes, because others may know an older name of the space.
+- **Whoever knows more of the log wins.** The number of a list begins with the last number of the log that its signer has. So an owner who was off and has not heard of a new device yet cannot take it off the list again: the server says that their number is too low, and they wait until they have the rest of the log, for at most 20 minutes. No clock has to be right.
+- **Whoever lacks a connection takes nobody off.** An owner may know that somebody belongs to the space, but not yet the connection of their device. Then the list says so, and the server only adds the devices that are in it. This works only for the same name. Before such an owner signs for the next name of the space, they wait for the missing connections, for at most 20 minutes. A list from somebody who knows all connections takes off what does not belong there.
+
+**What a former owner can still do:** until the new key is at the server, and again after the server has lost everything, until somebody has told it about the new key, they can sign lists, for example one without the others. They can read nothing that is newer than their removal. If they have spoiled something in this time, an owner removes the server and enters it again. That starts with another key and other names.
+
+**The entry has room for 32 owners and 64 keys.** Further owners cannot sign. After 64 keys, the server has to be removed and entered again. The same is true if the only person who has the key is removed before anybody else has got it. Entering the same server again without removing it only changes its addresses.
 
 **After a removal,** things happen in this order, so that somebody who was off does not have to meet anybody:
 
 1. The entry of the removal and the new key for each device that stays go under the old name of the space.
-2. A computer of the account registers the new name with the new list. From then on, nobody can add anything under the old one, and the removed device cannot read it. The server refuses this if the new list has a device that is not on the old one, because that device could not fetch its key.
+2. A computer of an owner registers the new name with the new list. From then on, nobody can add anything under the old one, and the removed device cannot read it. The server refuses this if the new list has a device that is not on the old one, because that device could not fetch its key.
 3. Everything after that goes under the new name. A device that was off reads the old name first and then the new one.
 
 If the server does not know the space at all, because it is new or has lost everything, this begins with the oldest name that is still known, at most seven before the current one. So a device that has missed several keys gets all of them.
-
-If another owner removes somebody, steps 2 and 3 wait for a computer of the account. Until then, devices exchange the new changes only directly.
 
 **On battery,** the connection ends after 5 minutes without news. Then there is a short one every 15 minutes, and one at once if the device has something to say. There is one connection for all spaces on the same server.
 
@@ -94,7 +105,7 @@ If another owner removes somebody, steps 2 and 3 wait for a computer of the acco
 
 | Need | How |
 | --- | --- |
-| **Who may use it** | An account is a public key plus a contact address. The owner of a space registers it with a signature. Members need no account |
+| **Who may use it** | An account is a public key plus a contact address. Whoever enters the server registers it with a signature, and lets a key sign that all owners of the space get. Members need no account |
 | **Separation** | Every request names a space and is signed by a device on its list. The server has no function that lists spaces, and answers "unknown" for foreign ones |
 | **Fair use** | Limits per account for storage, traffic and connections, so that one team cannot slow down the others. Large objects count separately |
 | **Relaying** | Only between devices of a registered space, so that the server is no open relay for strangers. A device with an invitation gets in with a pass until it has joined |
@@ -170,7 +181,7 @@ For an encrypted space, a team can instead make a server an ordinary **member** 
 | From | To | How |
 | --- | --- | --- |
 | No server | Mailbox | An owner enters it. Devices send it what is missing |
-| Mailbox | No server | An owner removes it. The entry reaches the others directly or through the server. When all have confirmed it, a computer of the account has everything deleted. If that never happens, the server deletes it by itself after 30 days, and the devices give up then too. If it was the home, a device takes over with a higher term |
+| Mailbox | No server | An owner removes it. The entry reaches the others directly or through the server. When all have confirmed it, a computer of an owner has everything deleted. If that never happens, the server deletes it by itself after 30 days, and the devices give up then too. If it was the home, a device takes over with a higher term |
 | Mailbox | Another mailbox | Remove the first one, and enter the other one when that is done. Changing in one step comes with O4 |
 | Federated | Whole database | The home sends a snapshot. An entry in the log ends the old order. Unconfirmed changes are sent as new ones |
 | Whole database | Federated | An owner names a device as home. Its copy moves into the ordinary tables, as when [joining](frt_sync.md#9-joining-leaving-long-absence) |

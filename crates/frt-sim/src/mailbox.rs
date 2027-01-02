@@ -16,7 +16,7 @@ use frt_box::feed::Batch;
 use frt_box::setup::SetupCode;
 use frt_box::{
     AccountLimits, AccountSecret, CutOff, Feed, HelloOutcome, ListOutcome, News, NewsPiece,
-    RegistrationPolicy, Request, Response, ServerSecret, Shelf,
+    RegistrationPolicy, Request, Response, ServerSecret, Shelf, StreamId,
 };
 use frt_net::links::DatabaseId;
 use frt_net::mailbox::{AskId, MailAction, MailRules, Mailbox, Place};
@@ -24,17 +24,19 @@ use frt_sync::apply::Outcome;
 use frt_sync::change::{Change, Op, Step};
 use frt_sync::contact::Contact;
 use frt_sync::crypto::{
-    ConnectionKey, ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag,
+    ConnectionKey, ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
+    SpaceTag,
 };
 use frt_sync::decide::{Admission, Decided, Draft, Wish, admission};
 use frt_sync::errors::{Error, Result as SyncResult};
 use frt_sync::exchange::{Outgoing, Session};
-use frt_sync::governance::{DeviceRecord, Role};
+use frt_sync::governance::{DeviceRecord, GovOp, LogPayload, Role};
 use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::join::{create_invitation, join_in_memory};
-use frt_sync::mail::{FromMail, MailStock, MailTaken, ToMail};
+use frt_sync::mail::{FromMail, MailStock, MailTaken, ToMail, list_number};
 use frt_sync::ordered;
-use frt_sync::tx::Tx;
+use frt_sync::server::SignerKey;
+use frt_sync::tx::{Limit, Tx};
 use frt_sync::tx_mem::MemTx;
 use frt_sync::value::{Key, Value};
 
@@ -97,9 +99,16 @@ counts! {
     joins: "devices that have joined", 50;
     wiped: "servers that have lost everything", 30;
     removed: "devices that were removed", 200;
-    unlisted: "devices that had to meet somebody, because nobody knew their connection", 0;
+    unlisted: "devices that had to meet somebody, because of a known limit", 0;
     left: "servers that were removed", 200;
     second_owner: "removals by an owner that is not the home", 30;
+    roles: "persons who became an owner, or were one", 300;
+    gone_owners: "owners who were removed", 10;
+    given: "owners who got the key for the server", 200;
+    replaced: "keys for the server that were replaced", 50;
+    attacks: "lists with a key that was replaced, all refused", 50;
+    late: "runs in which only new owners could sign", 0;
+    orphans: "servers that no owner had the key for", 0;
     saving: "runs with devices that save energy", 200;
 }
 
@@ -131,6 +140,8 @@ struct Computer {
     news_at: u64,
     feed: Feed,
     tick_at: Option<u64>,
+    /// When this store asks for another key, and whether it is the first one that does.
+    renew: Option<(u64, bool)>,
 }
 
 impl Computer {
@@ -158,6 +169,8 @@ enum Event {
     Said(usize, u64, ToMail),
     Open(usize),
     Tick(usize, u64),
+    /// Look whether another key has to sign for the server.
+    Renew(usize, u64),
 }
 
 struct World<'c> {
@@ -172,11 +185,22 @@ struct World<'c> {
     account: AccountSecret,
     has_server: bool,
     was_wiped: bool,
+    /// Nobody could tell the server that it was removed.
+    has_lost_key: bool,
     /// With the epoch that it must never reach.
     removed: BTreeMap<usize, u64>,
     /// Whose connection was not known in time to whoever closed the old name, and who that was. This
     /// is a known limit: such a device has to meet somebody.
     unlisted: BTreeMap<usize, usize>,
+    /// Who has joined through somebody who was behind, so that it may lack a part of the log that nobody
+    /// brings again. This is a known limit too.
+    behind: BTreeSet<usize>,
+    /// The owners, with all decisions that somebody has made, also if the home does not know them yet.
+    owners: BTreeSet<PersonKey>,
+    /// How many keys the server has seen, for each first one.
+    signers: BTreeMap<SignerKey, usize>,
+    /// How often each computer has brought the same piece.
+    brought: BTreeMap<(usize, StreamId, u64), u32>,
     keys: u64,
     ids: u64,
     /// Nothing gets lost anymore.
@@ -207,7 +231,7 @@ impl<'c> World<'c> {
         let home = rng.below(count);
         // The last computer can be another one of the first person.
         let has_second = count > 2 && home != count - 1 && rng.percent(30);
-        let other_owner = (count > 2 && rng.percent(30)).then_some(1);
+        let other_owner = (count > 2 && rng.percent(50)).then_some(1);
         let saving = rng.percent(40);
         let mut members = BTreeMap::new();
         let mut devices = Vec::new();
@@ -228,6 +252,8 @@ impl<'c> World<'c> {
             devices.push(DeviceRecord::from_cert(cert));
             computers.push(computer);
         }
+        let owners = members.iter().filter(|(_, role)| role.is_owner());
+        let owners = owners.map(|(&person, _)| person).collect();
         let home_key = computers[home].device();
         for computer in &mut computers {
             let member = ordered::Member {
@@ -267,8 +293,13 @@ impl<'c> World<'c> {
             account,
             has_server: false,
             was_wiped: false,
+            has_lost_key: false,
             removed: BTreeMap::new(),
             unlisted: BTreeMap::new(),
+            behind: BTreeSet::new(),
+            owners,
+            signers: BTreeMap::new(),
+            brought: BTreeMap::new(),
             keys: 1,
             ids: 0,
             is_calm: false,
@@ -341,7 +372,7 @@ impl<'c> World<'c> {
         let computer = &mut self.computers[n];
         computer.session = Some(computer.session());
         computer.life += 1;
-        (computer.at, computer.stock) = (None, None);
+        (computer.at, computer.stock, computer.renew) = (None, None, None);
         let actions = computer.mailbox.opened(DATABASE, now);
         self.act(n, actions);
         self.tell_stock(n, true)
@@ -386,6 +417,104 @@ impl<'c> World<'c> {
             let said = stock.map_or(ToMail::Nothing, |stock| ToMail::Stock(Box::new(stock)));
             self.say(n, said);
         }
+        self.look_at_signers(n)
+    }
+
+    /// As the real store does it.
+    fn look_at_signers(&mut self, n: usize) -> Result {
+        let now = self.now;
+        let computer = &mut self.computers[n];
+        let Some(session) = &computer.session else {
+            return Ok(());
+        };
+        let due = session.signers_due(&computer.tx).map_err(text)?;
+        let Some(due) = due else {
+            computer.renew = None;
+            return Ok(());
+        };
+        if (computer.renew).is_none_or(|(_, was_first)| due.is_first && !was_first) {
+            let pause = match due.is_first {
+                true => 1 + self.rng.below(200) as u64,
+                false => MINUTE + self.rng.below(60_000) as u64,
+            };
+            let computer = &mut self.computers[n];
+            computer.renew = Some((now + pause, due.is_first));
+            let life = computer.life;
+            self.at(now + pause, Event::Renew(n, life));
+        }
+        Ok(())
+    }
+
+    /// As the real broker does it.
+    fn renew(&mut self, n: usize) -> Result {
+        let computer = &mut self.computers[n];
+        if computer.renew.is_none_or(|(at, _)| at > self.now) {
+            return Ok(());
+        }
+        computer.renew = None;
+        let Some(session) = &computer.session else {
+            return Ok(());
+        };
+        let Some(due) = session.signers_due(&computer.tx).map_err(text)? else {
+            return Ok(());
+        };
+        let next = due.replaces.then(|| seed(&mut self.rng));
+        let person = &computer.person;
+        let wish = frt_broker::mailbox::change_signers(person, &due.server, next, &due.owners)
+            .ok_or_else(|| format!("{n} does not have the key"))?;
+        self.note(|| {
+            format!(
+                "{n} gives {} owners a key, new: {}",
+                due.owners.len(),
+                due.replaces
+            )
+        });
+        match due.replaces {
+            true => self.counts.replaced += 1,
+            false => self.counts.given += due.owners.len() as u64,
+        }
+        match self.decide(n, &wish)? {
+            true => Ok(()),
+            false => Err(format!("{n} could not change the key")),
+        }
+    }
+
+    /// Somebody who was an owner still has the key from before, and the server knows a later one.
+    fn attack(&mut self, n: usize) -> Result {
+        let computer = &self.computers[n];
+        if self.owners.contains(&computer.person.public()) {
+            return Ok(());
+        }
+        let Some(record) = computer.tx.mail().map_err(text)? else {
+            return Ok(());
+        };
+        let (server, person) = (record.server, &computer.person);
+        let first = server.signers[0].key;
+        if self
+            .signers
+            .get(&first)
+            .is_none_or(|&seen| seen <= server.signers.len())
+        {
+            return Ok(());
+        }
+        let epochs = computer.tx.epochs().map_err(text)?;
+        for epoch in epochs.values() {
+            let (name, own) = (server.name_of(epoch.space_tag), [computer.connection]);
+            let last = u64::MAX - 1;
+            let list =
+                frt_broker::mailbox::sign_list(person, &server, name, None, &own, false, last);
+            let Some(list) = list else {
+                return Ok(());
+            };
+            let result = self.shelf.register(list, self.now);
+            if result.outcome != frt_box::RegisterOutcome::Refused {
+                return Err(format!(
+                    "{n} is no owner, and the server says {:?}",
+                    result.outcome
+                ));
+            }
+            self.counts.attacks += 1;
+        }
         Ok(())
     }
 
@@ -406,11 +535,16 @@ impl<'c> World<'c> {
                 self.computers[n].at = Some(tag);
                 self.tell_stock(n, true)?;
             }
-            FromMail::Load { id, what, after } => {
+            FromMail::Load {
+                id,
+                what,
+                after,
+                up_to,
+            } => {
                 let computer = &self.computers[n];
                 let at = computer.at.ok_or("nobody has said the name")?;
                 let session = computer.session.as_ref().expect("it is open");
-                let piece = session.mail_piece(&computer.tx, at, what, after);
+                let piece = session.mail_piece(&computer.tx, at, what, after, up_to);
                 let piece = piece.map_err(text)?;
                 self.say(n, ToMail::Piece { id, piece });
             }
@@ -431,13 +565,23 @@ impl<'c> World<'c> {
                 tag,
                 replaces,
                 is_empty,
+                above,
             } => {
                 let computer = &self.computers[n];
                 let session = computer.session.as_ref().expect("it is open");
-                let connections = match is_empty {
-                    true => vec![],
-                    false => session.mail_members(&computer.tx).map_err(text)?,
+                let (connections, adds_only) = match is_empty {
+                    true => (vec![], false),
+                    false => {
+                        let allowed = session.mail_members(&computer.tx).map_err(text)?;
+                        (allowed.connections, allowed.lacks > 0)
+                    }
                 };
+                let log = computer
+                    .tx
+                    .meta()
+                    .map_err(text)?
+                    .ok_or("no space")?
+                    .log_number;
                 let server = (computer.tx.mail().map_err(text)?)
                     .ok_or("no server")?
                     .server;
@@ -447,15 +591,38 @@ impl<'c> World<'c> {
                     tag,
                     replaces,
                     &connections,
-                    self.now,
+                    adds_only,
+                    list_number(log, above),
                 );
+                let devices = computer.tx.devices().map_err(text)?;
+                let epochs = computer.tx.epochs().map_err(text)?;
+                let epoch = epochs.keys().next_back().copied().unwrap_or(0);
+                for (at, other) in self.computers.iter().enumerate() {
+                    let is_active = devices.get(&other.device()).is_some_and(|it| it.active);
+                    let has_key = other.tx.epochs().map_err(text)?.contains_key(&epoch);
+                    // Nobody is taken off the list for the same name.
+                    let name = frt_box::SpaceTag(tag.0);
+                    let is_there = self.shelf.authorize_tag(other.key(), name).is_some();
+                    // Whoever has the key can wait until it is on the next list.
+                    if is_active
+                        && !(adds_only && replaces.is_none() && is_there)
+                        && !connections.contains(&other.connection)
+                        && (replaces.is_some() || !has_key)
+                    {
+                        self.unlisted.insert(at, n);
+                    }
+                }
                 if replaces.is_some() {
-                    let devices = computer.tx.devices().map_err(text)?;
-                    let unlisted = (self.computers.iter().enumerate()).filter(|(_, other)| {
-                        devices.get(&other.device()).is_some_and(|it| it.active)
-                            && !connections.contains(&other.connection)
-                    });
-                    self.unlisted.extend(unlisted.map(|(other, _)| (other, n)));
+                    // Nobody can bring anything under the old name anymore. A device that has joined has
+                    // no log from before that, and perhaps nobody had brought it yet.
+                    let first = computer.tx.log(0, Limit::count(1)).map_err(text)?;
+                    let first = first.first().map_or(0, |entry| entry.number);
+                    for (other, its) in self.computers.iter().enumerate() {
+                        let meta = its.tx.meta().map_err(text)?;
+                        if meta.is_some_and(|meta| meta.log_number + 1 < first) {
+                            self.unlisted.insert(other, self.home);
+                        }
+                    }
                 }
                 let list = list.map(|list| Request::Register(list).encode());
                 self.say(n, ToMail::List { id, list });
@@ -589,6 +756,11 @@ impl<'c> World<'c> {
                 }
             }
             Event::Open(n) => self.open_store(n)?,
+            Event::Renew(n, life) => {
+                if self.computers[n].life == life {
+                    self.renew(n)?;
+                }
+            }
             Event::Tick(n, time) => {
                 if self.computers[n].tick_at == Some(time) {
                     self.computers[n].tick_at = None;
@@ -617,12 +789,20 @@ impl<'c> World<'c> {
                 Response::CreateAccount(result.outcome)
             }
             Request::Register(list) => {
+                let chain = list
+                    .signers
+                    .first()
+                    .map(|first| (first.key.0, list.signers.len()));
                 let result = self.shelf.register(list, now);
                 let is_ok = matches!(
                     result.outcome,
                     frt_box::RegisterOutcome::Ok | frt_box::RegisterOutcome::Added
                 );
                 self.counts.lists += u64::from(is_ok);
+                if let (true, Some((first, place))) = (is_ok, chain) {
+                    let seen = self.signers.entry(first).or_default();
+                    *seen = place.max(*seen);
+                }
                 gone.add(result.cut_off);
                 Response::Register(result.outcome)
             }
@@ -645,6 +825,12 @@ impl<'c> World<'c> {
             }
             Request::Put(request) => {
                 self.counts.puts += 1;
+                let piece = (n, request.stream.id, request.number);
+                let times = self.brought.entry(piece).or_default();
+                *times += 1;
+                if *times > 40 {
+                    return Err(format!("{n} brings the same piece again and again"));
+                }
                 let result = self.shelf.put(caller, request, now);
                 // Before the news, as in the real one.
                 self.end_news(&result.cut_off);
@@ -868,6 +1054,87 @@ impl<'c> World<'c> {
         Ok(role.is_some_and(Role::is_owner))
     }
 
+    /// Somebody who is an owner, and knows it.
+    fn boss(&self) -> Result<usize> {
+        let mut here = self.here().into_iter();
+        let is_boss = |n: &usize| {
+            let is_known = self.owners.contains(&self.computers[*n].person.public());
+            is_known && self.is_owner(*n).is_ok_and(|is_owner| is_owner)
+        };
+        here.find(is_boss)
+            .ok_or_else(|| "nobody is an owner".into())
+    }
+
+    /// Whether the home knows all that this person has decided.
+    fn is_confirmed(&self, person: PersonKey) -> Result<bool> {
+        for computer in &self.computers {
+            if computer.person.public() == person && !computer.tx.outbox().map_err(text)?.is_empty()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the home may not know yet what somebody has decided about the role of this person.
+    fn has_open_role(&self, person: PersonKey) -> Result<bool> {
+        for n in self.here() {
+            let open = self.computers[n].tx.outbox().map_err(text)?;
+            let is_role = |payload: &LogPayload| match payload {
+                LogPayload::Governance(it) => {
+                    matches!(&it.op, GovOp::SetRole { person: of, .. } if *of == person)
+                }
+                LogPayload::Data(_) => false,
+            };
+            if open.iter().any(|own| is_role(&own.payload)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Somebody becomes an owner, or is not one anymore.
+    fn set_role(&mut self) -> Result {
+        let here = self.here();
+        let (by, who) = (*self.rng.pick(&here), *self.rng.pick(&here));
+        let [own, person] = [by, who].map(|n| self.computers[n].person.public());
+        let is_owner = self.owners.contains(&person);
+        // If somebody else has just decided the opposite, the home might see it the other way round.
+        let knows = (self.members(by)?.get(&person)).map(|role| role.is_owner()) == Some(is_owner);
+        if !knows || self.has_open_role(person)? || !self.may_decide(by, own, person, is_owner)? {
+            return Ok(());
+        }
+        let role = match is_owner {
+            true => Role::Writer,
+            false => Role::Owner,
+        };
+        if self.decide(by, &Wish::SetRole { person, role })? {
+            self.note(|| format!("{by} makes {who} a {role:?}"));
+            self.counts.roles += 1;
+            match is_owner {
+                true => self.owners.remove(&person),
+                false => self.owners.insert(person),
+            };
+        }
+        Ok(())
+    }
+
+    /// In this simple model, all that somebody decides has to count. So nobody decides anything who is an
+    /// owner no longer, and nobody stops being one before the home knows all that they have decided.
+    fn may_decide(
+        &self,
+        by: usize,
+        own: PersonKey,
+        other: PersonKey,
+        was_owner: bool,
+    ) -> Result<bool> {
+        Ok(own != other
+            && self.owners.contains(&own)
+            && self.is_owner(by)?
+            && self.members(by)?.contains_key(&other)
+            && (!(was_owner || self.owners.contains(&other)) || self.is_confirmed(other)?))
+    }
+
     fn here(&self) -> Vec<usize> {
         let all = 0..self.computers.len();
         all.filter(|n| self.computers[*n].has_joined && !self.removed.contains_key(n))
@@ -875,13 +1142,22 @@ impl<'c> World<'c> {
     }
 
     fn set_server(&mut self) -> Result {
-        let server = frt_broker::mailbox::enter(&self.computers[0].person, &self.code);
+        let boss = self.boss()?;
+        let person = self.computers[boss].person.public();
+        let seeds = [seed(&mut self.rng), seed(&mut self.rng)];
+        let owners = self
+            .members(boss)?
+            .into_iter()
+            .filter(|(_, role)| role.is_owner());
+        let owners: Vec<_> = owners.map(|(person, _)| person).collect();
+        let [account, signer] = seeds;
+        let server = frt_broker::mailbox::enter(person, &owners, &self.code, account, signer);
         let server = Some(server.map_err(|err| err.to_string())?);
-        if self.decide(0, &Wish::SetServer { server })? {
-            self.note(|| "the server is entered".into());
+        if self.decide(boss, &Wish::SetServer { server })? {
+            self.note(|| format!("{boss} enters the server"));
             self.has_server = true;
             // It counts as soon as the home has put it into the log, and then the others hear of it.
-            self.meet(0, self.home)?;
+            self.meet(boss, self.home)?;
             for n in self.here() {
                 self.meet(self.home, n)?;
             }
@@ -893,17 +1169,24 @@ impl<'c> World<'c> {
     fn remove(&mut self) -> Result {
         let here = self.here();
         let (by, who) = (*self.rng.pick(&here), *self.rng.pick(&here));
-        // Only the first person can tell the server.
-        let is_possible = by != who && who != 0 && who != self.home && here.len() > 2;
-        if !is_possible || !self.is_owner(by)? {
+        if by == who || who == self.home || here.len() <= 2 {
             return Ok(());
         }
-        let (person, device) = (
-            self.computers[who].person.public(),
-            self.computers[who].device(),
-        );
+        let [own, person] = [by, who].map(|n| self.computers[n].person.public());
+        let device = self.computers[who].device();
         let epoch = self.epoch(by)?;
-        let wish = match person == self.computers[0].person.public() {
+        // Only the first person can have two.
+        let all = self.computers.iter();
+        let has_two = all.filter(|other| other.person.public() == person).count() > 1;
+        let was_owner = !has_two && self.owners.contains(&person);
+        let is_possible = match own == person {
+            true => self.owners.contains(&own) && self.is_owner(by)? && self.is_confirmed(own)?,
+            false => self.may_decide(by, own, person, was_owner)?,
+        };
+        if !is_possible {
+            return Ok(());
+        }
+        let wish = match has_two {
             true => Wish::RemoveDevice { person, device },
             false => Wish::RemoveMember { person },
         };
@@ -918,6 +1201,10 @@ impl<'c> World<'c> {
             self.counts.removed += 1;
             self.counts.second_owner += u64::from(by != self.home);
             self.removed.insert(who, epoch + 1);
+            if was_owner {
+                self.owners.remove(&person);
+                self.counts.gone_owners += 1;
+            }
         }
         Ok(())
     }
@@ -933,28 +1220,32 @@ impl<'c> World<'c> {
         if n >= 7 {
             return Ok(());
         }
+        // The only owner may not have heard of it yet.
+        let Ok(host) = self.boss() else {
+            return Ok(());
+        };
         let seed = self.rng.next();
         let computer = computer(n, n, false, seed);
         let (secret, connection) = (computer.secret.clone(), computer.connection);
         let cert = DeviceCert::for_device(&computer.person, &secret);
         self.computers.push(computer);
-        let owner = self.computers[0].person.clone();
-        let device = self.computers[0].device();
+        let owner = self.computers[host].person.clone();
+        let device = self.computers[host].device();
         let now = self.now;
         let new = new_invitation(Role::Writer, connection, vec![], now);
-        let invitation = self.with(0, |_, tx| {
+        let invitation = self.with(host, |_, tx| {
             create_invitation(tx, SPACE, owner.public(), device, new)
         })?;
         let request = JoinRequest::create(&invitation, &secret, cert).map_err(|e| e.to_string())?;
         for _ in 0..3 {
-            let step = self.with(0, |session, tx| {
+            let step = self.with(host, |session, tx| {
                 admission(session, tx, owner.public(), &request, now / 1_000)
             })?;
             let response = match step {
                 Admission::Admit(draft) => {
                     let signed = draft.sign(&owner);
-                    self.with(0, |session, tx| draft.save(session, tx, signed))?;
-                    self.meet(0, self.home)?;
+                    self.with(host, |session, tx| draft.save(session, tx, signed))?;
+                    self.meet(host, self.home)?;
                     continue;
                 }
                 Admission::Key(key) => key.answer(&owner).map_err(text)?,
@@ -962,16 +1253,31 @@ impl<'c> World<'c> {
                 Admission::Look { .. } => break,
             };
             if response.key_package.is_none() {
-                self.meet(0, self.home)?;
+                self.meet(host, self.home)?;
                 continue;
             }
             let (others, new) = self.computers.split_at_mut(n);
-            join_in_memory(&others[0].tx, &mut new[0].tx, &SCHEMA, &secret, &response)
-                .map_err(text)?;
+            join_in_memory(
+                &others[host].tx,
+                &mut new[0].tx,
+                &SCHEMA,
+                &secret,
+                &response,
+            )
+            .map_err(text)?;
             new[0].has_joined = true;
+            let end = |n: usize| -> Result<_> {
+                let meta = self.computers[n].tx.meta().map_err(text)?;
+                let meta = meta.ok_or("no space")?;
+                Ok((meta.epoch, meta.log_number))
+            };
+            let (epoch, log) = end(n)?;
+            if epoch < self.keys || log < end(self.home)?.1 {
+                self.behind.insert(n);
+            }
             self.set_contact(n)?;
             self.open_store(n)?;
-            self.meet(0, n)?;
+            self.meet(host, n)?;
             self.counts.joins += 1;
             self.note(|| format!("{n} joins"));
             return Ok(());
@@ -1018,7 +1324,8 @@ impl<'c> World<'c> {
     fn step(&mut self) -> Result {
         let n = *self.rng.pick(&self.here());
         match self.rng.below(100) {
-            0..40 => self.change(n)?,
+            0..34 => self.change(n)?,
+            34..40 | 94..98 => self.set_role()?,
             40..52 => {
                 let is_on = self.computers[n].is_on;
                 self.note(|| format!("{n} is {}", if is_on { "off" } else { "on" }));
@@ -1047,6 +1354,8 @@ impl<'c> World<'c> {
                 self.was_wiped = true;
                 self.counts.wiped += 1;
                 self.shelf = Shelf::new(open_policy());
+                // Former owners can sign again, until somebody has told it about the next key.
+                self.signers.clear();
                 self.add_account()?;
                 for n in 0..self.computers.len() {
                     self.cut(n);
@@ -1058,7 +1367,11 @@ impl<'c> World<'c> {
                     self.cut(n);
                 }
             }
-            _ => {}
+            _ => {
+                for n in 0..self.computers.len() {
+                    self.attack(n)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1101,16 +1414,51 @@ impl<'c> World<'c> {
             let actions = self.computers[n].mailbox.set_saving(false, now);
             self.act(n, actions);
         }
-        self.run_for(40 * MINUTE)?;
+        self.run_for(90 * MINUTE)?;
+        let knows = |n: &usize| {
+            let stock = self.computers[*n].stock.as_ref();
+            stock.is_some_and(|stock| stock.can_sign && stock.waits_hours == 0)
+        };
+        if !self.here().iter().any(knows) {
+            // Whoever can sign has just joined, and leaves it to others for a day.
+            self.counts.late += 1;
+            self.run_for(25 * HOUR)?;
+        }
+        for n in std::mem::take(&mut self.behind) {
+            let log = |n: usize| -> Result<_> {
+                let meta = self.computers[n].tx.meta().map_err(text)?;
+                Ok(meta.map(|meta| meta.log_number))
+            };
+            if log(n)? < log(self.home)? {
+                self.unlisted.insert(n, self.home);
+            }
+        }
         for (n, signer) in std::mem::take(&mut self.unlisted) {
             if !self.removed.contains_key(&n) && !self.removed.contains_key(&signer) {
                 self.counts.unlisted += 1;
                 self.note(|| format!("{n} was not on a list, and meets {signer}"));
                 self.meet(n, signer)?;
-                self.run_for(40 * MINUTE)?;
+                self.run_for(90 * MINUTE)?;
             }
         }
+        if !self.has_signer() {
+            // Whoever had the key was removed before anybody else got it. Then the server has to be entered
+            // again.
+            self.counts.orphans += 1;
+            self.note(|| "no owner can sign for the server".into());
+            let boss = self.boss()?;
+            self.decide(boss, &Wish::SetServer { server: None })?;
+            let here = self.here();
+            for (&a, &b) in here.iter().flat_map(|a| here.iter().map(move |b| (a, b))) {
+                self.meet(a, b)?;
+            }
+            self.run_for(90 * MINUTE)?;
+            self.has_lost_key = true;
+            self.set_server()?;
+            self.run_for(90 * MINUTE)?;
+        }
         self.check()?;
+        self.check_signers()?;
         self.check_silence()?;
         self.end_server()
     }
@@ -1155,8 +1503,58 @@ impl<'c> World<'c> {
         }
         self.shelf.tidy(usize::MAX);
         let left = self.shelf.total_pieces();
-        if left > 0 {
+        // Nobody could tell it that the old names are not needed anymore. It deletes them by itself.
+        if left > 0 && !self.has_lost_key {
             return Err(format!("{left} pieces stay on the server"));
+        }
+        Ok(())
+    }
+
+    /// Whether anybody is left who can tell the server something, and knows it.
+    fn has_signer(&self) -> bool {
+        let can_sign = |n: &usize| {
+            let stock = self.computers[*n].stock.as_ref();
+            stock.is_some_and(|stock| stock.can_sign)
+        };
+        self.here().iter().any(can_sign)
+    }
+
+    /// Exactly the owners have the key, and the server knows it.
+    fn check_signers(&mut self) -> Result {
+        let meta = self.computers[self.home].tx.meta().map_err(text)?;
+        let server = meta.and_then(|meta| meta.server).ok_or("no server")?;
+        let has: BTreeSet<_> = server.copies.keys().copied().collect();
+        if has != self.owners {
+            return Err(format!(
+                "{has:?} can sign, and the owners are {:?}",
+                self.owners
+            ));
+        }
+        let seen = self.signers.get(&server.signers[0].key);
+        if seen != Some(&server.signers.len()) {
+            return Err(format!(
+                "the server knows key {seen:?} of {}",
+                server.signers.len()
+            ));
+        }
+        let own = [self.computers[self.home].connection];
+        for computer in &self.computers {
+            let person = &computer.person;
+            let list = frt_broker::mailbox::sign_list(
+                person,
+                &server,
+                SpaceTag([1; 32]),
+                None,
+                &own,
+                false,
+                1,
+            );
+            if list.is_some() != self.owners.contains(&person.public()) {
+                return Err("the wrong persons can sign".into());
+            }
+        }
+        for n in 0..self.computers.len() {
+            self.attack(n)?;
         }
         Ok(())
     }
@@ -1182,7 +1580,8 @@ impl<'c> World<'c> {
 
     /// The owner removes the server. Everybody hears it through the server itself.
     fn end_server(&mut self) -> Result {
-        if !self.decide(0, &Wish::SetServer { server: None })? {
+        let boss = self.boss()?;
+        if !self.decide(boss, &Wish::SetServer { server: None })? {
             return Err("the server could not be removed".into());
         }
         self.note(|| "the server is removed".into());
@@ -1198,9 +1597,19 @@ impl<'c> World<'c> {
         }
         match self.shelf.total_active_spaces() {
             0 => Ok(()),
+            // It deletes that by itself after 30 days.
+            _ if self.has_lost_key => Ok(()),
             count => Err(format!("the server still has {count} spaces")),
         }
     }
+}
+
+fn seed(rng: &mut Rng) -> [u8; 32] {
+    let mut seed = [0; 32];
+    for part in seed.chunks_mut(8) {
+        part.copy_from_slice(&rng.next().to_le_bytes());
+    }
+    seed
 }
 
 fn computer(n: usize, person: usize, saves: bool, seed: u64) -> Computer {
@@ -1226,6 +1635,7 @@ fn computer(n: usize, person: usize, saves: bool, seed: u64) -> Computer {
         news_at: 0,
         feed: Feed::new(frt_box::ConnectionKey(connection.0)),
         tick_at: None,
+        renew: None,
     }
 }
 

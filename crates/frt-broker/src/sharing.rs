@@ -25,7 +25,7 @@ use frt_sync::names::{Name, PersonCard};
 use frt_sync::outside::CannotLeave;
 use frt_sync::server::{Server, ServerKey};
 
-use crate::grants::{DatabaseId, now_unix_ms, now_unix_secs};
+use crate::grants::{DatabaseId, now_unix_secs};
 use crate::install::Manager;
 use crate::life::Phase;
 use crate::mailbox::WrongCode;
@@ -84,7 +84,7 @@ pub struct ServerState {
     pub is_leaving: bool,
     /// This computer is connected with it, or was the last time it tried.
     pub reachable: bool,
-    /// The server knows the space. Before that, a computer of whoever has entered it has to tell it.
+    /// The server knows the space. Before that, a computer of an owner has to tell it.
     pub is_ready: bool,
     /// Unix time. `None` if there was no contact since the start.
     pub last_contact_ms: Option<u64>,
@@ -118,7 +118,18 @@ pub(crate) struct WantedList {
     pub server: Vec<u8>,
     pub tag: [u8; 32],
     pub replaces: Option<[u8; 32]>,
+    pub number: u64,
     pub connections: Vec<[u8; 32]>,
+    pub adds_only: bool,
+}
+
+/// Other persons are owners of a space now, see `SignersWanted` in `broker.frt`.
+pub(crate) struct WantedSigners {
+    pub db: DatabaseId,
+    pub space: u64,
+    pub server: Vec<u8>,
+    pub replaces: bool,
+    pub owners: Vec<[u8; 32]>,
 }
 
 /// A space that this computer joins now. See [`Broker::away`] for how far it is.
@@ -343,8 +354,8 @@ impl Broker {
         self.manage(move |m| m.set_server(id, space, &code))
     }
 
-    /// Only an owner can. A computer of whoever has entered the server tells it to delete everything,
-    /// once all others know. If the server cannot be reached, it does so itself after 30 days.
+    /// Only an owner can. A computer of an owner tells the server to delete everything, once all others
+    /// know. If the server cannot be reached, it does so itself after 30 days.
     pub fn remove_server(&self, id: DatabaseId, space: u64) -> io::Result<Decision> {
         self.govern(id, space, Wish::SetServer { server: None })
     }
@@ -395,13 +406,25 @@ impl Manager {
         space: u64,
         code: &str,
     ) -> io::Result<Result<Decision, CannotUse>> {
-        let server = match self.person().server(code) {
+        let owners: Vec<_> = {
+            let spaces = self.directory.lock();
+            let members = spaces.members(id, space).unwrap_or_default().iter();
+            let owners = members.filter(|member| member.role.is_owner());
+            owners.map(|member| member.person).collect()
+        };
+        let mut server = match self.person().server(code, &owners) {
             Ok(server) => server,
             Err(wrong) => return Ok(Err(CannotUse::Code(wrong))),
         };
-        let has = self.space_state(id, space)?.server;
-        if has.is_some_and(|has| has.leaving || has.key != server.key.0) {
-            return Ok(Err(CannotUse::HasServer));
+        if let Some(has) = self.space_state(id, space)?.server {
+            if has.leaving || has.key != server.key.0 {
+                return Ok(Err(CannotUse::HasServer));
+            }
+            let addresses = std::mem::take(&mut server.addresses);
+            server = Server {
+                addresses,
+                ..Server::decode(&has.entry).map_err(io::Error::other)?
+            };
         }
         let server = Some(server);
         self.govern(id, space, &Wish::SetServer { server }).map(Ok)
@@ -421,7 +444,19 @@ impl Manager {
         }))
     }
 
-    /// The store knows the members, but not the account at the server.
+    /// The store knows who the owners are, and cannot make a key that only they can read.
+    pub(crate) fn renew_signers(&mut self, wanted: &WantedSigners) -> io::Result<()> {
+        let server = Server::decode(&wanted.server).map_err(io::Error::other)?;
+        let owners: Vec<_> = wanted.owners.iter().copied().map(PersonKey).collect();
+        let wish = self.person().signers(&server, wanted.replaces, &owners);
+        let wish =
+            wish.ok_or_else(|| io::Error::other("this person does not have the last one"))?;
+        // If something is in the way, the store asks again.
+        self.govern(wanted.db, wanted.space, &wish)?;
+        Ok(())
+    }
+
+    /// The store knows the members, but not the key that signs.
     pub(crate) fn sign_list(&self, wanted: WantedList) -> io::Result<()> {
         let server = Server::decode(&wanted.server).map_err(io::Error::other)?;
         let connections: Vec<_> = wanted.connections.into_iter().map(ConnectionKey).collect();
@@ -430,7 +465,8 @@ impl Manager {
             SpaceTag(wanted.tag),
             wanted.replaces.map(SpaceTag),
             &connections,
-            now_unix_ms(),
+            wanted.adds_only,
+            wanted.number,
         );
         // If the store has ended meanwhile, the next one asks again.
         let call = Call::ListSigned {

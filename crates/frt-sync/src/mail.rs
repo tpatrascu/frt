@@ -26,8 +26,9 @@ use crate::crypto::{
 };
 use crate::errors::{Error, Result};
 use crate::exchange::{Handled, Outgoing, Session};
+use crate::governance::SpaceMembers;
 use crate::message::{Cards, Changes, Contacts, MAX_MESSAGE_BYTES, Message};
-use crate::server::Server;
+use crate::server::{MAX_COPIES, MAX_SIGNERS, Server, SignerKey};
 use crate::tx::{EpochRecord, Hash, Limit, MailRecord, Meta, Records, Tx};
 
 const DOMAIN_MAIL_KEY: &str = "frt v1 mail key";
@@ -47,6 +48,10 @@ pub const MAX_MEMORY_BYTES: usize = 1024 * 1024;
 /// So long, a device tries to tell the others through a server that was removed. After that, the
 /// server has deleted everything by itself.
 pub const LEAVING_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// For so many hours after it has joined, a device leaves it to others to tell a server about the space. It
+/// cannot know under which name the server has it, and what the devices that are off still need from there.
+pub const LATE_HOURS: u64 = 24;
 /// One message between store and sync service is never longer.
 pub const MAX_MAIL_BYTES: usize = MAX_MESSAGE_BYTES + 1024;
 
@@ -120,6 +125,14 @@ pub struct Line {
     pub is_own: bool,
 }
 
+/// The connections that may use the mailbox of a space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailMembers {
+    pub connections: Vec<ConnectionKey>,
+    /// So many devices belong here too, and this one does not know their connections yet.
+    pub lacks: u32,
+}
+
 /// What the sync service has to know about the mailbox of a space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailStock {
@@ -127,15 +140,21 @@ pub struct MailStock {
     /// An owner has removed the server. The others still learn that through it.
     pub is_leaving: bool,
     /// Of so many devices of the space, this one does not know the connection. They would lose
-    /// their place on the server if this device said now who may use it.
+    /// their place on the server if this device registered the next name now.
     pub lacks: u32,
+    /// The person of this device can say who may use it.
+    pub can_sign: bool,
+    /// If the server does not know this device, it leaves it to others to change that, for so many hours.
+    pub waits_hours: u8,
+    /// The space had other names before this device joined, under which others may still look for it.
+    pub lacks_names: bool,
     /// Under which names the server may know the space, the newest first. Never empty.
     pub tags: Vec<SpaceTag>,
     /// What `lines` is about, one of `tags`.
     pub at: SpaceTag,
     pub lines: Vec<Line>,
-    /// Another one means that other devices belong to the space now, or that one of them has another
-    /// connection.
+    /// Another one means that the server needs another list: because other devices belong to the space
+    /// now, one of them has another connection, or another key signs.
     pub members: Hash,
     /// As the sync service has given it.
     pub memory: Vec<u8>,
@@ -156,7 +175,7 @@ pub enum ToMail {
     /// The answer to [`FromMail::Take`]. What was good is saved now, and the rest will never be. With
     /// `later`, this is not decided yet.
     Taken { id: u32, later: bool },
-    /// The answer to [`FromMail::Sign`]. `None` if this is not a device of whoever has the account.
+    /// The answer to [`FromMail::Sign`]. `None` if the person of this device cannot sign.
     List { id: u32, list: Option<Vec<u8>> },
 }
 
@@ -172,6 +191,8 @@ pub enum FromMail {
         id: u32,
         what: What,
         after: u64,
+        /// Of the log, nothing after this number.
+        up_to: u64,
     },
     Take {
         id: u32,
@@ -184,6 +205,8 @@ pub enum FromMail {
         tag: SpaceTag,
         replaces: Option<SpaceTag>,
         is_empty: bool,
+        /// The server has had a list with this number, so that of the next one has to be higher.
+        above: u64,
     },
     Remember {
         memory: Vec<u8>,
@@ -201,6 +224,9 @@ impl ToMail {
                 stock.server.write_to(&mut out);
                 out.byte(u8::from(stock.is_leaving));
                 out.length(stock.lacks as usize);
+                out.byte(u8::from(stock.can_sign));
+                out.byte(stock.waits_hours);
+                out.byte(u8::from(stock.lacks_names));
                 out.length(stock.tags.len());
                 stock.tags.iter().for_each(|tag| out.bytes(&tag.0));
                 out.bytes(&stock.at.0);
@@ -251,6 +277,9 @@ impl ToMail {
             0 => {
                 let server = Server::read_from(input)?;
                 let (is_leaving, lacks) = (flag(input)?, input.length()? as u32);
+                let can_sign = flag(input)?;
+                let waits_hours = input.byte()?;
+                let lacks_names = flag(input)?;
                 let count = input.length()?;
                 let tags = input.list(count, 32, |input| Ok(SpaceTag(input.array()?)))?;
                 let at = SpaceTag(input.array()?);
@@ -270,6 +299,9 @@ impl ToMail {
                     server,
                     is_leaving,
                     lacks,
+                    can_sign,
+                    waits_hours,
+                    lacks_names,
                     tags,
                     at,
                     lines,
@@ -311,11 +343,17 @@ impl FromMail {
                 out.number(0);
                 out.bytes(&tag.0);
             }
-            Self::Load { id, what, after } => {
+            Self::Load {
+                id,
+                what,
+                after,
+                up_to,
+            } => {
                 out.number(1);
                 out.length(*id as usize);
                 what.write_to(&mut out);
                 out.long(*after);
+                out.long(*up_to);
             }
             Self::Take { id, tag, bytes } => {
                 out.number(2);
@@ -328,6 +366,7 @@ impl FromMail {
                 tag,
                 replaces,
                 is_empty,
+                above,
             } => {
                 out.number(3);
                 out.length(*id as usize);
@@ -337,6 +376,7 @@ impl FromMail {
                     out.bytes(&replaces.0);
                 }
                 out.byte(u8::from(*is_empty));
+                out.long(*above);
             }
             Self::Remember { memory } => {
                 out.number(4);
@@ -361,6 +401,7 @@ impl FromMail {
                 id: input.length()? as u32,
                 what: What::read_from(input)?,
                 after: input.long()?,
+                up_to: input.long()?,
             },
             2 => Self::Take {
                 id: input.length()? as u32,
@@ -375,6 +416,7 @@ impl FromMail {
                     false => None,
                 },
                 is_empty: flag(input)?,
+                above: input.long()?,
             },
             4 => {
                 let memory = input.blob()?;
@@ -412,6 +454,36 @@ pub enum MailTaken {
     Later,
 }
 
+/// The key that signs for the server has to be changed, because other persons are owners now. Somebody
+/// with the key of the person makes it into a [`Wish`](crate::decide::Wish::SetSigners).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignersDue {
+    pub server: Server,
+    /// Somebody has the key who is no longer an owner, so it needs to be another one. Otherwise, owners
+    /// only lack a copy of it.
+    pub replaces: bool,
+    /// Who gets a copy.
+    pub owners: Vec<PersonKey>,
+    /// Other devices leave it to this one: it is the home, or the reason is a decision of its own.
+    pub is_first: bool,
+}
+
+/// So many lists can have the same log behind them.
+const LISTS_BITS: u32 = 20;
+
+/// The number of the list that a device signs which has the log up to here. The server takes only a higher
+/// one than the last. So whoever does not know yet that somebody has come cannot take them off the list
+/// again, and no clock has to be right. `above` is the last number, if the server has refused a lower one.
+pub fn list_number(log: u64, above: u64) -> u64 {
+    let first = log.min(u64::MAX >> (LISTS_BITS + 1)) << LISTS_BITS;
+    first.max(above.saturating_add(1))
+}
+
+/// Whether whoever signed the list with the first number had more of the log.
+pub fn knows_more(number: u64, than: u64) -> bool {
+    number >> LISTS_BITS > than >> LISTS_BITS
+}
+
 fn mail_key(epoch: &EpochKey) -> EpochKey {
     EpochKey::from_bytes(blake3::derive_key(DOMAIN_MAIL_KEY, epoch.as_bytes()))
 }
@@ -446,6 +518,12 @@ fn open(epoch: &EpochRecord, bytes: &[u8]) -> Option<Message> {
     Message::decode(&plain).ok()
 }
 
+/// Whether the space had other names before this device joined, under which others may still look for it.
+pub(crate) fn lacks_names(epochs: &BTreeMap<u64, EpochRecord>) -> bool {
+    let first = epochs.keys().next();
+    epochs.len() < MAX_TAGS && first.is_some_and(|&first| first > 1)
+}
+
 impl Session {
     /// What the mailbox of this space needs to know. `at` is the name by which the server knows the
     /// space, if that is known. `None` if there is no mailbox.
@@ -469,15 +547,20 @@ impl Session {
             (Some(server), Some(record)) if record.server.is_same(server) => {
                 // Only the addresses are others, or it was entered again.
                 let same = record.left.is_none() && record.server == *server;
-                (!same).then(|| MailRecord {
+                (!same || record.waits_until == Some(0)).then(|| MailRecord {
                     server: server.clone(),
                     left: None,
+                    waits_until: record.waits_until.map(|until| match until {
+                        0 => now_secs + LATE_HOURS * 3_600,
+                        until => until,
+                    }),
                     memory: record.memory.clone(),
                 })
             }
             (Some(server), _) => Some(MailRecord {
                 server: server.clone(),
                 left: None,
+                waits_until: None,
                 memory: Vec::new(),
             }),
             (None, Some(record)) => match record.left {
@@ -504,15 +587,13 @@ impl Session {
             None => record.expect("or it is new"),
         };
         let epochs = tx.epochs()?;
-        let tags: Vec<_> = (epochs.values().rev())
-            .take(MAX_TAGS)
-            .map(|epoch| epoch.space_tag)
-            .collect();
+        let name = |epoch: &EpochRecord| record.server.name_of(epoch.space_tag);
+        let tags: Vec<_> = epochs.values().rev().take(MAX_TAGS).map(name).collect();
         let at = at.filter(|at| tags.contains(at)).or(tags.first().copied());
         let Some(at) = at else {
             return Ok(None);
         };
-        let epoch = (epochs.values().find(|epoch| epoch.space_tag == at)).expect("it is in tags");
+        let epoch = known_as(&epochs, &record.server, at).expect("it is in tags");
         let lines = self.mail_lines(tx, &meta, &epochs, epoch, record.left)?;
         let contacts = self.contacts(tx, &members)?;
         if !contacts.contains_key(&self.member().device) {
@@ -520,30 +601,83 @@ impl Session {
             // would not have this device in it, and one without anybody deletes everything.
             return Ok(None);
         }
-        let lacks = (members.devices.keys())
-            .filter(|&&it| members.is_active_device(it) && !contacts.contains_key(&it));
+        let person = members
+            .devices
+            .get(&self.member().device)
+            .map(|me| me.person);
+        let can_sign = person.is_some_and(|me| {
+            members.is_owner_person(me) && record.server.copies.contains_key(&me)
+        });
+        // A clock that was wrong then must not make it longer.
+        let left = record.waits_until.unwrap_or(0).saturating_sub(now_secs);
+        let waits_hours = left.div_ceil(3_600).min(LATE_HOURS) as u8;
+        let allowed = self.mail_members(tx)?;
+        let needed = digest(record.server.signer(), &allowed.connections);
         Ok(Some(MailStock {
             server: record.server,
             is_leaving: record.left.is_some(),
-            lacks: lacks.count() as u32,
+            lacks: allowed.lacks,
+            can_sign,
+            waits_hours,
+            lacks_names: lacks_names(&epochs),
             tags,
             at,
             lines,
-            members: digest(&self.mail_members(tx)?),
+            members: needed,
             memory: record.memory,
         }))
     }
 
-    /// The connections that may use the mailbox: those of all active devices.
-    pub fn mail_members<T: Tx>(&self, tx: &T) -> Result<Vec<ConnectionKey>> {
+    /// Who may use the mailbox: all active devices.
+    pub fn mail_members<T: Tx>(&self, tx: &T) -> Result<MailMembers> {
         let meta = self.member().meta(tx)?;
         let members = self.member().load_members(tx, &meta)?;
-        let mut keys: Vec<_> = (self.contacts(tx, &members)?.into_values())
+        let contacts = self.contacts(tx, &members)?;
+        let lacks = (members.devices.keys())
+            .filter(|&&it| members.is_active_device(it) && !contacts.contains_key(&it))
+            .count() as u32;
+        let mut connections: Vec<_> = (contacts.into_values())
             .map(|contact| contact.cert.connection)
             .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        Ok(keys)
+        connections.sort_unstable();
+        connections.dedup();
+        Ok(MailMembers { connections, lacks })
+    }
+
+    /// Whether the key that signs for the server has to be changed, and by this device. Only somebody who
+    /// has the key can do it. `None` also if an own decision about it still waits for the home.
+    ///
+    /// Everybody else waits a moment, and by then it is usually done.
+    pub fn signers_due<T: Tx>(&self, tx: &T) -> Result<Option<SignersDue>> {
+        let meta = self.member().meta(tx)?;
+        let me = self.member().device;
+        let known = self.member().load_members(tx, &meta)?;
+        let expected = self.member().expected_members(tx, &meta)?;
+        let Some((replaces, mut owners)) = lacking_signers(&expected) else {
+            return Ok(None);
+        };
+        let person = expected.devices.get(&me).map(|me| me.person);
+        let (Some(person), Some(server)) = (person, &expected.server) else {
+            return Ok(None);
+        };
+        let may = expected.is_active_device(me) && expected.is_owner_person(person);
+        if !may || !server.copies.contains_key(&person) {
+            return Ok(None);
+        }
+        let room = match replaces {
+            true => MAX_COPIES,
+            false => MAX_COPIES - server.copies.len(),
+        };
+        // Whoever makes the new key has to be able to replace it too.
+        owners.sort_by_key(|&owner| owner != person);
+        owners.truncate(room);
+        let is_first = meta.home == me || lacking_signers(&known).is_none();
+        Ok(Some(SignersDue {
+            server: server.clone(),
+            replaces,
+            owners,
+            is_first,
+        }))
     }
 
     fn mail_lines<T: Tx>(
@@ -697,24 +831,31 @@ impl Session {
         at: SpaceTag,
         what: What,
         after: u64,
+        up_to: u64,
     ) -> Result<Option<(u64, Vec<u8>)>> {
         let meta = self.member().meta(tx)?;
         let epochs = tx.epochs()?;
-        let Some(epoch) = epochs.values().find(|epoch| epoch.space_tag == at) else {
+        let Some(record) = tx.mail()? else {
             return Ok(None);
         };
+        let Some(epoch) = known_as(&epochs, &record.server, at) else {
+            return Ok(None);
+        };
+        let at = epoch.space_tag;
         let members = self.member().load_members(tx, &meta)?;
         let is_now = epoch.epoch == meta.epoch;
         let me = self.member().device;
         let piece = match what {
             What::Log(term) if term == meta.term => {
-                let left = tx.mail()?.and_then(|record| record.left);
-                let end = left.map_or(u64::MAX, |(number, _)| number);
+                let end = record.left.map_or(u64::MAX, |(number, _)| number);
                 let message = self.entries(tx, at, after, epoch.epoch)?;
                 message.and_then(|message| match message {
                     Message::Entries(mut entries) => {
                         // As in `mail_lines`. Whoever signed a batch signed all of it.
-                        entries.batches.retain(|batch| batch.first_number <= end);
+                        entries.batches.retain(|batch| {
+                            let is_early = batch.last_number().is_some_and(|last| last <= up_to);
+                            batch.first_number <= end && is_early
+                        });
                         let last = entries.batches.last()?.last_number()?;
                         Some((last, Message::Entries(entries)))
                     }
@@ -790,7 +931,7 @@ impl Session {
     fn device_at<T: Tx>(
         &self,
         tx: &T,
-        members: &crate::governance::SpaceMembers,
+        members: &SpaceMembers,
         connection: ConnectionKey,
     ) -> Result<Option<DeviceKey>> {
         let contacts = self.contacts(tx, members)?;
@@ -820,7 +961,9 @@ impl Session {
         let nothing = || Ok(MailTaken::Done(vec![]));
         let mut meta = self.member().meta(tx)?;
         let epochs = tx.epochs()?;
-        let Some(epoch) = epochs.values().find(|epoch| epoch.space_tag == tag) else {
+        let record = tx.mail()?;
+        let epoch = (record.as_ref()).and_then(|it| known_as(&epochs, &it.server, tag));
+        let Some(epoch) = epoch else {
             return nothing();
         };
         let message = open(epoch, bytes);
@@ -843,6 +986,10 @@ impl Session {
                 .any(|it| !members.devices.contains_key(&it.device()) && it.verify().is_ok()),
             Some(Message::Cards(cards)) => (cards.cards.iter())
                 .any(|it| !members.members.contains_key(&it.person) && it.verify().is_ok()),
+            // For a new device, the home brings what is before that again, but after it.
+            Some(Message::Entries(entries)) if meta.home != self.member().device => {
+                self.are_early(tx, &meta, entries)?
+            }
             _ => false,
         };
         if is_early && epoch.epoch == meta.epoch {
@@ -906,8 +1053,33 @@ fn changes(space_tag: SpaceTag, envelopes: Vec<crate::envelope::Envelope>) -> Me
     })
 }
 
-fn digest(keys: &[ConnectionKey]) -> Hash {
+/// The epoch of this name on the server.
+fn known_as<'a>(
+    epochs: &'a BTreeMap<u64, EpochRecord>,
+    server: &Server,
+    name: SpaceTag,
+) -> Option<&'a EpochRecord> {
+    let mut newest_first = epochs.values().rev();
+    newest_first.find(|epoch| server.name_of(epoch.space_tag) == name)
+}
+
+/// Whether the key has to be replaced, and who needs a copy. `None` if everything is as it should be.
+fn lacking_signers(members: &SpaceMembers) -> Option<(bool, Vec<PersonKey>)> {
+    let server = members.server.as_ref()?;
+    let owners = || (members.members.keys().copied()).filter(|&it| members.is_owner_person(it));
+    let has_other = |it: &PersonKey| !members.is_owner_person(*it);
+    if server.copies.keys().any(has_other) && server.signers.len() < MAX_SIGNERS {
+        return Some((true, owners().collect()));
+    }
+    let lacking: Vec<_> = owners()
+        .filter(|owner| !server.copies.contains_key(owner))
+        .collect();
+    (!lacking.is_empty() && server.copies.len() < MAX_COPIES).then_some((false, lacking))
+}
+
+fn digest(signer: SignerKey, keys: &[ConnectionKey]) -> Hash {
     let mut hasher = Hasher::new_derive_key(DOMAIN_MAIL_MEMBERS);
+    hasher.update(&signer);
     keys.iter().for_each(|key| {
         hasher.update(&key.0);
     });

@@ -81,7 +81,9 @@ impl Refusal {
     pub fn of(response: &Response) -> Option<Self> {
         match response {
             Response::CreateAccount(CreateAccountOutcome::Refused)
-            | Response::Register(RegisterOutcome::Refused | RegisterOutcome::Unlisted)
+            | Response::Register(
+                RegisterOutcome::Refused | RegisterOutcome::Unlisted | RegisterOutcome::Outdated(_),
+            )
             | Response::Put(PutOutcome::Refused)
             | Response::Done(DoneOutcome::Refused) => Some(Self::Refused),
             Response::CreateAccount(CreateAccountOutcome::LimitReached)

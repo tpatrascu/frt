@@ -18,7 +18,7 @@ use crate::identity::{DeviceCert, JoinRequest};
 use crate::message::{JoinResponse, JoinStatus, RemovedNotice};
 use crate::names::{Name, PersonCard};
 use crate::ordered::Rotation;
-use crate::server::Server;
+use crate::server::{Copies, Server, SignerKey, SignerLink};
 use crate::tx::{InviteRecord, Tx};
 
 /// Everything that a person signs for a space. There is deliberately nothing for bytes of somebody
@@ -97,6 +97,13 @@ pub enum Wish {
     SetServer {
         server: Option<Server>,
     },
+    /// See [`GovOp::SetSigners`]. No user decides this. It follows from who is an owner, see
+    /// [`Session::signers_due`].
+    SetSigners {
+        base: SignerKey,
+        next: Option<SignerLink>,
+        copies: Copies,
+    },
 }
 
 impl Wish {
@@ -110,6 +117,11 @@ impl Wish {
             (Wish::SetSpaceName { name }, None) => GovOp::SetSpaceName { name: name.clone() },
             (Wish::SetServer { server }, None) => GovOp::SetServer {
                 server: server.clone(),
+            },
+            (Wish::SetSigners { base, next, copies }, None) => GovOp::SetSigners {
+                base: *base,
+                next: *next,
+                copies: copies.clone(),
             },
             (&Wish::RemoveMember { person }, Some(new_tag)) => {
                 GovOp::RemoveMember { person, new_tag }

@@ -1271,7 +1271,9 @@ impl<D: Database> World<D> {
                     }
                 }
                 // Spaces with a server have a simulation of their own, see `crate::mailbox`.
-                SyncEvent::Mail { .. } | SyncEvent::ListWanted { .. } => {}
+                SyncEvent::Mail { .. }
+                | SyncEvent::ListWanted { .. }
+                | SyncEvent::SignersWanted { .. } => {}
                 SyncEvent::Members {
                     space,
                     members,

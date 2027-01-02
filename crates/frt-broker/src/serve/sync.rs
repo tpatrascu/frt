@@ -9,7 +9,7 @@ use super::*;
 use crate::life::{SyncAction, SyncLife};
 use crate::proto::store_control::Event as StoreEvent;
 use crate::proto::{MemberRecord, NetworkRecord};
-use crate::sharing::WantedList;
+use crate::sharing::{WantedList, WantedSigners};
 use crate::space_sync;
 use crate::spaces::{self, Contacted, Directory, Space, SpaceEvent};
 use crate::sync_proto::SyncControlConfigureReply;
@@ -828,7 +828,9 @@ impl Loop {
                 server,
                 tag,
                 replaces,
+                number,
                 connections,
+                adds_only,
             } => self.tell(Work::SignList(Box::new(WantedList {
                 run,
                 space,
@@ -836,7 +838,21 @@ impl Loop {
                 server,
                 tag,
                 replaces,
+                number,
                 connections,
+                adds_only,
+            }))),
+            StoreEvent::SignersWanted {
+                space,
+                server,
+                replaces,
+                owners,
+            } => self.tell(Work::RenewSigners(Box::new(WantedSigners {
+                db,
+                space,
+                server,
+                replaces,
+                owners,
             }))),
             StoreEvent::MessageTaken => {
                 if let Some(life) = self.lives.get_mut(&db) {

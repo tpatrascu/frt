@@ -11,12 +11,12 @@ use crate::decide::{Decided, Draft, Wish};
 use crate::exchange::{MAX_WAIT_FOR_LOST_MS, Session};
 use crate::governance::{DeviceRecord, Role};
 use crate::identity::{DeviceCert, assert_strictly_canonical};
-use crate::mail::{FromMail, LEAVING_SECS, Line, MailStock, MailTaken, ToMail, What};
+use crate::mail::{FromMail, LEAVING_SECS, Line, MailStock, MailTaken, ToMail, What, lacks_names};
 use crate::ordered::Member;
 use crate::schema::Schema;
-use crate::server::{Purpose, SealedAccount, Server, ServerKey};
+use crate::server::{SealedKey, Server, SignerLink, example};
 use crate::test_tables::{insert, schema};
-use crate::tx::{Hash, Tx};
+use crate::tx::{Hash, MailRecord, Records, Tx};
 use crate::tx_mem::MemTx;
 
 const SPACE: u64 = 7;
@@ -30,13 +30,7 @@ struct Device<'a> {
 }
 
 fn server(person: &PersonSecret) -> Server {
-    let key = ServerKey(ConnectionSecret::from_seed([90; 32]).public().0);
-    Server {
-        key,
-        addresses: vec!["192.0.2.7:4433".into()],
-        purpose: Purpose::Mailbox,
-        account: SealedAccount::seal(person, key, &[5; 32]).unwrap(),
-    }
+    example(&[person.public()], [5; 32])
 }
 
 impl<'a> Device<'a> {
@@ -74,7 +68,9 @@ impl<'a> Device<'a> {
         for line in stock.lines {
             let mut after = line.after;
             while after < line.last {
-                let piece = self.session.mail_piece(&self.tx, at, line.what, after);
+                let piece = self
+                    .session
+                    .mail_piece(&self.tx, at, line.what, after, u64::MAX);
                 let Some((number, bytes)) = piece.unwrap() else {
                     panic!("{line:?} has nothing after {after}");
                 };
@@ -166,6 +162,17 @@ fn with_server(schema: &Schema) -> [Device<'_>; 3] {
     let at = all[0].stock().at;
     let pieces = all[0].pieces(at);
     for device in &mut all[1..] {
+        // They have heard of it from somebody else.
+        let records = Records {
+            mail: Some(Some(MailRecord {
+                server: server.clone(),
+                left: None,
+                waits_until: None,
+                memory: vec![],
+            })),
+            ..Records::default()
+        };
+        device.tx.write(&[], &records).unwrap();
         for (_, bytes) in &pieces {
             assert!(device.take(at, bytes));
         }
@@ -237,7 +244,10 @@ fn the_new_key_goes_to_whoever_stays() {
     let new = stock.at;
     assert_eq!(stock.tags, [new, old]);
     assert_ne!(stock.members, before);
-    assert_eq!(ana.session.mail_members(&ana.tx).unwrap().len(), 2);
+    assert_eq!(
+        ana.session.mail_members(&ana.tx).unwrap().connections.len(),
+        2
+    );
 
     let first = ana.pieces(old);
     let keys: Vec<_> = (first.iter())
@@ -287,7 +297,7 @@ fn the_home_waits_for_lost_entries_that_the_mailbox_shows() {
     let last_piece = |ana: &Device<'_>| {
         let meta = ana.tx.meta().unwrap().unwrap();
         let log = What::Log(meta.term);
-        let piece = (ana.session).mail_piece(&ana.tx, at, log, meta.log_number - 1);
+        let piece = (ana.session).mail_piece(&ana.tx, at, log, meta.log_number - 1, u64::MAX);
         piece.unwrap().unwrap().1
     };
 
@@ -383,7 +393,7 @@ fn a_contact_of_somebody_unknown_waits() {
     let piece = |contact: Contact, device: &Device<'_>| {
         let epochs = device.tx.epochs().unwrap();
         let message = crate::message::Message::Contacts(crate::message::Contacts {
-            space_tag: at,
+            space_tag: epochs[&1].space_tag,
             contacts: vec![contact],
         });
         crate::mail::seal(&epochs[&1], &message).unwrap()
@@ -405,7 +415,10 @@ fn a_contact_of_somebody_unknown_waits() {
     assert_eq!(ana.stock().lacks, 1);
     assert!(ana.take(at, &bytes));
     assert_eq!(ana.stock().lacks, 0);
-    assert_eq!(ana.session.mail_members(&ana.tx).unwrap().len(), 4);
+    assert_eq!(
+        ana.session.mail_members(&ana.tx).unwrap().connections.len(),
+        4
+    );
 
     // Each member can put something like this there, and it looks newer.
     let mut wrong = contact.clone();
@@ -413,6 +426,241 @@ fn a_contact_of_somebody_unknown_waits() {
     let wrong = piece(wrong, &ana);
     assert!(ana.take(at, &wrong));
     assert_eq!(ana.tx.contacts().unwrap()[&secret.public()], contact);
+}
+
+/// Everybody brings all they have, and takes what the others have brought.
+fn meet_at_the_server(all: &mut [Device<'_>]) {
+    for _ in 0..2 {
+        for from in 0..all.len() {
+            let at = all[from].stock().at;
+            let pieces = all[from].pieces(at);
+            for (to, device) in all.iter_mut().enumerate() {
+                for (_, bytes) in pieces.iter().filter(|_| to != from) {
+                    device.take(at, bytes);
+                }
+            }
+        }
+    }
+}
+
+/// What the broker of this device makes of it, with this seed for the next key.
+fn renew(device: &Device<'_>, seed: u8) -> Wish {
+    let due = device.session.signers_due(&device.tx).unwrap().unwrap();
+    let (server, me) = (due.server, device.person.public());
+    let now = server.copies[&me].open(&device.person, server.key).unwrap();
+    assert_eq!(PersonSecret::from_seed(now).public().0, server.signer());
+    let seed = if due.replaces { [seed; 32] } else { now };
+    let public = PersonSecret::from_seed(seed).public().0;
+    let sealed = |owner| SealedKey::seal(owner, server.key, &seed).unwrap();
+    Wish::SetSigners {
+        base: server.signer(),
+        next: due.replaces.then_some(SignerLink {
+            key: public,
+            sig: server.signers[0].sig,
+        }),
+        copies: due.owners.iter().map(|&it| (it, sealed(it))).collect(),
+    }
+}
+
+/// Ana decides the order, and has entered the server. Then others become owners, and she does not stay
+/// one.
+#[test]
+fn every_owner_can_sign_and_nobody_else() {
+    let schema = schema();
+    let mut all = with_server(&schema);
+    let persons = [0, 1, 2].map(|n: usize| all[n].person.public());
+    let due = |device: &Device<'_>| {
+        let due = device.session.signers_due(&device.tx).unwrap();
+        due.map(|due| (due.replaces, due.owners, due.is_first))
+    };
+    let can_sign = |all: &mut [Device<'_>; 3]| all.each_mut().map(|it| it.stock().can_sign);
+    let owner = |person, role| Wish::SetRole { person, role };
+    assert_eq!(can_sign(&mut all), [true, false, false]);
+    assert!(all.iter().all(|device| due(device).is_none()));
+
+    for person in &persons[1..] {
+        all[0].decide(&owner(*person, Role::Owner));
+    }
+    meet_at_the_server(&mut all);
+    // Nobody else has anything to give.
+    let mut lacking = persons[1..].to_vec();
+    lacking.sort_unstable();
+    assert_eq!(due(&all[0]), Some((false, lacking, true)));
+    assert!(due(&all[1]).is_none() && due(&all[2]).is_none());
+    assert_eq!(can_sign(&mut all), [true, false, false]);
+    let members = all[0].stock().members;
+    let wish = renew(&all[0], 0);
+    all[0].decide(&wish);
+    meet_at_the_server(&mut all);
+    assert_eq!(can_sign(&mut all), [true; 3]);
+    assert_eq!(all[0].stock().members, members, "the same list is enough");
+
+    // Bob does it, and the home has not confirmed it yet.
+    all[1].decide(&owner(persons[0], Role::Writer));
+    let (replaces, owners, is_first) = due(&all[1]).unwrap();
+    assert!(replaces && is_first);
+    assert_eq!(owners, [persons[1], persons[2]], "first himself");
+    assert!(due(&all[0]).is_none() && due(&all[2]).is_none());
+    // Only what is confirmed decides who signs.
+    assert!(all[0].stock().can_sign);
+
+    // If he goes away now, another owner does the rest, a little later.
+    meet_at_the_server(&mut all);
+    assert_eq!(can_sign(&mut all), [false, true, true]);
+    assert!(due(&all[0]).is_none(), "she has nothing to decide anymore");
+    assert_eq!(
+        due(&all[2]),
+        Some((true, vec![persons[2], persons[1]], false))
+    );
+    let wishes = [renew(&all[1], 21), renew(&all[2], 22)];
+    all[1].decide(&wishes[0]);
+    all[2].decide(&wishes[1]);
+    assert!(due(&all[1]).is_none() && due(&all[2]).is_none());
+    // Both at the same time. One of them was the first.
+    meet_at_the_server(&mut all);
+    let servers = all.each_mut().map(|it| it.stock().server);
+    assert!(servers[0] == servers[1] && servers[0] == servers[2]);
+    assert_eq!(servers[0].signers.len(), 2);
+    assert_eq!(servers[0].copies.len(), 2);
+    assert!(
+        servers[0].copies[&persons[1]]
+            .open(&all[0].person, servers[0].key)
+            .is_none()
+    );
+    assert_eq!(can_sign(&mut all), [false, true, true]);
+    assert!(all.iter().all(|device| due(device).is_none()));
+    assert_ne!(
+        all[1].stock().members,
+        members,
+        "the server has to hear of the key"
+    );
+}
+
+/// If Bob is removed directly after he has entered a server, Ana must already have the key.
+#[test]
+fn whoever_enters_a_server_shares_the_key_before_the_home_has_confirmed_it() {
+    let schema = schema();
+    let mut all = with_server(&schema);
+    let persons = [0, 1].map(|n: usize| all[n].person.public());
+    let (person, role) = (persons[1], Role::Owner);
+    all[0].decide(&Wish::SetRole { person, role });
+    all[0].decide(&Wish::SetServer { server: None });
+    meet_at_the_server(&mut all);
+    let bob = &mut all[1];
+    assert!(bob.stock().is_leaving);
+    bob.session.forget_mail(&mut bob.tx).unwrap();
+
+    let server = Some(server(&bob.person));
+    bob.decide(&Wish::SetServer { server });
+    let due = bob.session.signers_due(&bob.tx).unwrap().unwrap();
+    assert!(due.is_first && !due.replaces);
+    assert_eq!(due.owners, [persons[0]]);
+    let wish = renew(bob, 0);
+    bob.decide(&wish);
+    assert!(bob.session.signers_due(&bob.tx).unwrap().is_none());
+}
+
+/// The record as a device gets it when it joins. The time counts from the first question on.
+#[test]
+fn who_has_just_joined_leaves_the_first_list_to_others_for_a_day() {
+    let schema = schema();
+    let [mut ana, mut bob, _] = with_server(&schema);
+    assert_eq!(ana.stock().waits_hours, 0);
+    let record = bob.tx.mail().unwrap().unwrap();
+    let waits_until = Some(0);
+    let records = Records {
+        mail: Some(Some(MailRecord {
+            waits_until,
+            ..record
+        })),
+        ..Records::default()
+    };
+    bob.tx.write(&[], &records).unwrap();
+    let mut waits = |hours: u64| {
+        let stock = (bob.session).mail_stock(&mut bob.tx, None, NOW + hours * 3_600);
+        stock.unwrap().unwrap().waits_hours
+    };
+    assert_eq!([0, 1, 23, 24, 500].map(&mut waits), [24, 23, 1, 0, 0]);
+}
+
+/// Bob makes two decisions at once, and the second is a removal. The home gets both in one piece, before
+/// the key that belongs to it.
+#[test]
+fn a_removal_that_comes_before_its_key_has_to_come_again() {
+    let schema = schema();
+    let [mut ana, mut bob, eva] = with_server(&schema);
+    let (his, hers) = (bob.person.public(), eva.person.public());
+    let at = ana.stock().at;
+    ana.decide(&Wish::SetRole {
+        person: his,
+        role: Role::Owner,
+    });
+    for (_, bytes) in ana.pieces(at) {
+        bob.take(at, &bytes);
+    }
+    bob.decide(&Wish::SetRole {
+        person: hers,
+        role: Role::Reader,
+    });
+    bob.decide(&Wish::RemoveMember { person: hers });
+    let pieces = bob.pieces(at);
+    let of_kind = |kind| -> Vec<_> {
+        let its = pieces.iter().filter(|(what, _)| what_kind(*what) == kind);
+        its.map(|(_, bytes)| bytes.clone()).collect()
+    };
+    let (changes, keys) = (of_kind("changes"), of_kind("offer"));
+    assert!(!changes.is_empty() && !keys.is_empty());
+    let before = ana.end();
+    assert!(changes.iter().any(|bytes| !ana.take(at, bytes)));
+    assert!(ana.end().0 == before.0);
+    for bytes in &keys {
+        assert!(ana.take(at, bytes));
+    }
+    for bytes in &changes {
+        assert!(ana.take(at, bytes));
+    }
+    assert_eq!(ana.end(), (before.0 + 1, before.1 + 2));
+}
+
+/// Whoever has joined after a removal does not know under which other names the others look for the space.
+#[test]
+fn a_device_knows_whether_it_lacks_older_names() {
+    let schema = schema();
+    let [mut ana, bob, _] = with_server(&schema);
+    let his = bob.person.public();
+    ana.decide(&Wish::RemoveMember { person: his });
+    let mut epochs = ana.tx.epochs().unwrap();
+    assert_eq!(epochs.len(), 2);
+    assert!(!ana.stock().lacks_names);
+    let second = epochs.split_off(&2);
+    assert!(lacks_names(&second));
+    // Those before the last eight are not used anymore.
+    let last = second[&2].clone();
+    let many: BTreeMap<_, _> = (2..10).map(|epoch| (epoch, last.clone())).collect();
+    assert!(!lacks_names(&many));
+}
+
+/// The home has brought the last entry already when a new device needs all of them.
+#[test]
+fn a_part_of_the_log_that_comes_too_early_has_to_come_again() {
+    let schema = schema();
+    let [mut ana, mut bob, _] = with_server(&schema);
+    let at = ana.stock().at;
+    let before = ana.end().1;
+    ana.write(1, "milk");
+    ana.write(2, "salt");
+    let piece = |after, up_to| {
+        let piece = (ana.session).mail_piece(&ana.tx, at, What::Log(1), after, up_to);
+        piece.unwrap().unwrap()
+    };
+    let (first, last) = (piece(before, before + 1), piece(before + 1, u64::MAX));
+    assert_eq!((first.0, last.0), (before + 1, before + 2));
+    assert!(!bob.take(at, &last.1));
+    assert!(bob.take(at, &first.1));
+    assert!(bob.take(at, &last.1));
+    assert_eq!(bob.end().1, before + 2);
+    // What is here already is never too early.
+    assert!(bob.take(at, &last.1) && bob.take(at, &first.1));
 }
 
 #[test]
@@ -510,6 +758,7 @@ fn all_that_store_and_service_say_is_strictly_canonical() {
             id: 1,
             what: What::Changes(ana.secret.public()),
             after: 3,
+            up_to: 8,
         },
         FromMail::Take {
             id: 1,
@@ -521,12 +770,14 @@ fn all_that_store_and_service_say_is_strictly_canonical() {
             tag,
             replaces: Some(SpaceTag([4; 32])),
             is_empty: false,
+            above: 9,
         },
         FromMail::Sign {
             id: 1,
             tag,
             replaces: None,
             is_empty: true,
+            above: 9,
         },
         FromMail::Remember { memory: vec![7] },
         FromMail::Forget,

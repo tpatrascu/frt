@@ -4,9 +4,14 @@
 //! other devices, because a session can only do one thing after the other. Everything that the
 //! service hears about a space was saved before.
 
-use frt_sync::mail::{FromMail, MailStock, MailTaken, ToMail};
+use frt_sync::mail::{FromMail, MailStock, MailTaken, ToMail, list_number};
 
 use super::*;
+
+/// Everybody who is not [the first one](SignersDue::is_first) waits so long before the key that signs for
+/// the server is changed, and the same once more as a part that depends on the device. If nothing has come
+/// of it, it begins again after this time.
+const RENEW_MS: u64 = 60_000;
 
 /// What the sync service was told about a space.
 #[derive(Default)]
@@ -16,6 +21,14 @@ pub(super) struct Mail {
     told: Option<MailStock>,
     /// Something has changed that the service has not heard of.
     pub(super) due: Option<u64>,
+    /// When the broker is asked to change the key that signs for the server.
+    renew: Option<Renew>,
+}
+
+#[derive(Clone, Copy)]
+struct Renew {
+    at: u64,
+    is_first: bool,
 }
 
 impl Mail {
@@ -23,18 +36,27 @@ impl Mail {
     pub(super) fn has_server(&self) -> bool {
         self.told.is_some()
     }
+
+    pub(super) fn next(&self) -> Option<u64> {
+        let renew = self.renew.map(|renew| renew.at);
+        self.due.into_iter().chain(renew).min()
+    }
 }
 
-/// Who may use the mailbox of a space from now on. The broker signs it, if the person of this device
-/// has entered the server.
+/// Who may use the mailbox of a space from now on. The broker signs it, if the person of this device is an
+/// owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WantedList {
     pub id: u32,
     pub server: frt_sync::server::Server,
     pub tag: SpaceTag,
     pub replaces: Option<SpaceTag>,
+    /// The number of the list, see [`list_number`].
+    pub number: u64,
     /// Empty if nobody needs the server anymore.
     pub connections: Vec<ConnectionKey>,
+    /// Others belong there too, and this device does not know their connections yet.
+    pub adds_only: bool,
 }
 
 impl Exchange {
@@ -86,11 +108,16 @@ impl Exchange {
                 }
                 self.tell_mail(working, space);
             }
-            FromMail::Load { id, what, after } => {
+            FromMail::Load {
+                id,
+                what,
+                after,
+                up_to,
+            } => {
                 let at = working.spaces.get(&space).and_then(|space| space.mail.at);
                 let piece = at.and_then(|at| {
                     self.attempt(working, space, &mut |session, tx| {
-                        session.mail_piece(tx, at, what, after)
+                        session.mail_piece(tx, at, what, after, up_to)
                     })
                 });
                 self.say_mail(
@@ -106,21 +133,27 @@ impl Exchange {
                 tag,
                 replaces,
                 is_empty,
+                above,
             } => {
                 let wanted = self.attempt(working, space, &mut |session, tx| {
-                    let Some(record) = tx.mail()? else {
+                    let (Some(record), Some(meta)) = (tx.mail()?, tx.meta()?) else {
                         return Ok(None);
                     };
-                    let connections = match is_empty {
-                        true => Vec::new(),
-                        false => session.mail_members(tx)?,
+                    let (connections, adds_only) = match is_empty {
+                        true => (Vec::new(), false),
+                        false => {
+                            let allowed = session.mail_members(tx)?;
+                            (allowed.connections, allowed.lacks > 0)
+                        }
                     };
                     Ok(Some(WantedList {
                         id,
                         server: record.server,
                         tag,
                         replaces,
+                        number: list_number(meta.log_number, above),
                         connections,
+                        adds_only,
                     }))
                 });
                 match wanted.flatten() {
@@ -182,8 +215,47 @@ impl Exchange {
         }
     }
 
+    /// See to it that exactly the owners can sign for the server. The broker makes the key, and decides it
+    /// in the name of the person. Then it is saved, and there is nothing to do anymore.
+    fn look_at_signers(&self, working: &mut Working, number: u64) {
+        // If something is wrong, the next step says so.
+        let due = self.with(working, number, &mut |session, tx| session.signers_due(tx));
+        let due: Option<SignersDue> = due.ok().flatten();
+        let now = self.now_ms();
+        let part = u64::from_le_bytes(*(self.own.identity().device().0.first_chunk()).expect("32"));
+        let Some(space) = working.spaces.get_mut(&number) else {
+            return;
+        };
+        let Some(due) = due else {
+            space.mail.renew = None;
+            return;
+        };
+        let is_first = due.is_first;
+        let known = (space.mail.renew).filter(|known| known.is_first || !is_first);
+        let renew = known.unwrap_or(Renew {
+            at: match is_first {
+                true => now,
+                false => now + RENEW_MS + part % RENEW_MS,
+            },
+            is_first,
+        });
+        let is_now = renew.at <= now;
+        space.mail.renew = Some(match is_now {
+            true => Renew {
+                at: now + RENEW_MS,
+                is_first,
+            },
+            false => renew,
+        });
+        if is_now {
+            let (space, due) = (number, Box::new(due));
+            self.event(SyncEvent::SignersWanted { space, due });
+        }
+    }
+
     /// Tell the service what there is, if that is different.
     pub(super) fn tell_mail(&self, working: &mut Working, number: u64) {
+        self.look_at_signers(working, number);
         let now_secs = self.unix_ms() / 1_000;
         let Some(at) = (working.spaces.get_mut(&number)).map(|space| {
             space.mail.due = None;

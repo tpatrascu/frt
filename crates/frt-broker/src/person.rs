@@ -25,8 +25,9 @@ use frt_box::SpaceList;
 use frt_ipc::Secret32;
 use frt_sync::crypto::{
     ConnectionKey, ConnectionSecret, CryptoError, DeviceKey, DeviceSecret, EpochKey, PersonKey,
-    PersonSecret, SpaceTag, X25519Public,
+    PersonSecret, SpaceTag, X25519Public, random_bytes,
 };
+use frt_sync::decide::Wish;
 use frt_sync::envelope::EpochKeyPackage;
 use frt_sync::governance::{GovOp, SignedGovOp};
 use frt_sync::identity::DeviceCert;
@@ -103,21 +104,41 @@ impl Person {
         LeaveRequest::sign(&self.0, space, device)
     }
 
-    /// Say which server a space uses, from the code that the server shows.
-    pub fn server(&self, code: &str) -> Result<Server, WrongCode> {
-        mailbox::enter(&self.0, code)
+    /// Say which server a space with these owners uses, from the code that the server shows.
+    pub fn server(&self, code: &str, owners: &[PersonKey]) -> Result<Server, WrongCode> {
+        let seeds = [random_bytes(), random_bytes()].map(|seed| seed.map_err(|_| WrongCode::NoKey));
+        let [account, signer] = seeds;
+        mailbox::enter(self.0.public(), owners, code, account?, signer?)
     }
 
-    /// Say who may use the mailbox of a space. `None` if somebody else has entered the server.
+    /// Let exactly these owners sign for the server of a space. `None` if this person cannot do that.
+    pub fn signers(&self, server: &Server, replaces: bool, owners: &[PersonKey]) -> Option<Wish> {
+        let next = match replaces {
+            true => Some(random_bytes().ok()?),
+            false => None,
+        };
+        mailbox::change_signers(&self.0, server, next, owners)
+    }
+
+    /// Say who may use the mailbox of a space. `None` if this person cannot do that.
     pub fn mailbox_list(
         &self,
         server: &Server,
         tag: SpaceTag,
         replaces: Option<SpaceTag>,
         connections: &[ConnectionKey],
-        now_ms: u64,
+        adds_only: bool,
+        number: u64,
     ) -> Option<SpaceList> {
-        mailbox::sign_list(&self.0, server, tag, replaces, connections, now_ms)
+        mailbox::sign_list(
+            &self.0,
+            server,
+            tag,
+            replaces,
+            connections,
+            adds_only,
+            number,
+        )
     }
 
     /// Give the key of an epoch to a device, which alone can open the package.

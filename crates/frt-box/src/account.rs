@@ -5,14 +5,16 @@
 //! Account keys are derived from both the owner's secret seed and the server's public key so
 //! two servers cannot correlate the same customer (D5).
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
-    AccountKey, ConnectionKey, DOMAIN_ACCOUNT_SEED, DOMAIN_SPACE_LIST, MAX_CONTACT_BYTES,
-    MAX_LIST_KEYS, MAX_MESSAGE_BYTES, MAX_RETENTION_SECS, ServerKey, Signature, SpaceTag,
+    AccountKey, ConnectionKey, DOMAIN_ACCOUNT_SEED, DOMAIN_FIRST_SIGNER, DOMAIN_NEXT_SIGNER,
+    DOMAIN_SPACE_LIST, MAX_CONTACT_BYTES, MAX_LIST_KEYS, MAX_MESSAGE_BYTES, MAX_RETENTION_SECS,
+    MAX_SIGNERS, ServerKey, Signature, SpaceTag,
 };
 
 /// Default per-space storage quota (1 GB, per D8).
@@ -383,6 +385,39 @@ pub struct AccountRecord {
     pub limits: AccountLimits,
     pub created_at_ms: u64,
     pub origin: AccountOrigin,
+    /// By the first key of each chain, how far it has come. See [`SpaceList::signers`].
+    pub signers: BTreeMap<AccountKey, CurrentSigner>,
+}
+
+/// The newest key of a chain that the server has seen. All before it count no longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentSigner {
+    /// How many keys the chain has up to this one.
+    pub place: u32,
+    pub key: AccountKey,
+}
+
+/// A key that may sign the lists of a space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextSigner {
+    pub key: AccountKey,
+    /// The first one is signed by the account, and each other one by the key before it.
+    pub sig: Signature,
+}
+
+impl NextSigner {
+    /// The account pays for what the space with this key stores. It cannot sign the lists of this space
+    /// itself from then on.
+    pub fn first(account: &AccountSecret, key: AccountKey) -> Self {
+        let sig = account.sign(DOMAIN_FIRST_SIGNER, &key.0);
+        Self { key, sig }
+    }
+
+    /// `key` replaces `before`.
+    pub fn after(before: &AccountSecret, key: AccountKey) -> Self {
+        let sig = before.sign(DOMAIN_NEXT_SIGNER, &key.0);
+        Self { key, sig }
+    }
 }
 
 /// Errors from account management or validation.
@@ -426,6 +461,9 @@ pub enum SpaceListError {
     TooManyKeys(usize),
     UnsortedOrDuplicateKey,
     SelfReplacement,
+    TooManySigners(usize),
+    /// The secret does not belong to the last key of the chain.
+    WrongSigner,
     Crypto(CryptoError),
 }
 
@@ -443,6 +481,10 @@ impl fmt::Display for SpaceListError {
             SpaceListError::SelfReplacement => {
                 write!(f, "space list cannot replace its own tag")
             }
+            SpaceListError::TooManySigners(n) => {
+                write!(f, "too many signers of a space list ({n})")
+            }
+            SpaceListError::WrongSigner => write!(f, "this key cannot sign the space list"),
             SpaceListError::Crypto(err) => write!(f, "space list crypto error: {err}"),
         }
     }
@@ -450,10 +492,17 @@ impl fmt::Display for SpaceListError {
 
 impl std::error::Error for SpaceListError {}
 
-/// Account-signed list of device connection keys authorized for one space tag.
+/// Signed list of device connection keys authorized for one space tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceList {
     pub account: AccountKey,
+    /// Who may sign the lists of this space, each in place of the one before. The last one has signed
+    /// this list. Without any, the account has.
+    ///
+    /// So several people can sign, and whoever must not do it anymore cannot: once the server has seen a
+    /// key, it refuses all before it. One account can be used for many spaces, each with a chain of its
+    /// own.
+    pub signers: Vec<NextSigner>,
     pub tag: SpaceTag,
     /// Strictly increasing list sequence number (`1 <= number < u64::MAX`).
     pub number: u64,
@@ -461,21 +510,32 @@ pub struct SpaceList {
     pub keys: Vec<ConnectionKey>,
     /// Previous active space tag replaced by this epoch rotation, if any.
     pub replaces: Option<SpaceTag>,
-    /// Ed25519 signature by `account` over [`DOMAIN_SPACE_LIST`] and the canonical list body.
+    /// Whoever has signed it does not know the connections of all members. So nobody who is already on the
+    /// list for this name is taken off it.
+    pub adds_only: bool,
+    /// Ed25519 signature by [`SpaceList::signer`] over [`DOMAIN_SPACE_LIST`] and the canonical list body.
     pub sig: Signature,
 }
 
 impl SpaceList {
     pub(crate) fn signable_bytes_parts(
         account: AccountKey,
+        signers: &[NextSigner],
         tag: SpaceTag,
         number: u64,
         keys: &[ConnectionKey],
         replaces: Option<SpaceTag>,
+        adds_only: bool,
     ) -> Vec<u8> {
-        let cap = 32 + 32 + 8 + 4 + keys.len() * 32 + 1 + replaces.map_or(0, |_| 32);
-        let mut out = Vec::with_capacity(cap);
+        let fixed = 32 + 4 + 32 + 8 + 4 + 1 + replaces.map_or(0, |_| 32) + 1;
+        let mut out = Vec::with_capacity(fixed + signers.len() * 96 + keys.len() * 32);
         out.extend_from_slice(&account.0);
+        let count = u32::try_from(signers.len()).expect("signer count fits in u32");
+        out.extend_from_slice(&count.to_le_bytes());
+        for signer in signers {
+            out.extend_from_slice(&signer.key.0);
+            out.extend_from_slice(&signer.sig.0);
+        }
         out.extend_from_slice(&tag.0);
         out.extend_from_slice(&number.to_le_bytes());
         let count = u32::try_from(keys.len()).expect("key count fits in u32");
@@ -490,16 +550,39 @@ impl SpaceList {
             }
             None => out.push(0),
         }
+        out.push(u8::from(adds_only));
         out
     }
 
-    /// Sort `keys`, validate all fields and public keys, and sign the space list with `secret`.
+    /// The key that has signed it.
+    pub fn signer(&self) -> AccountKey {
+        self.signers.last().map_or(self.account, |last| last.key)
+    }
+
+    /// The account signs for itself, without any other key.
     pub fn sign(
+        secret: &AccountSecret,
+        tag: SpaceTag,
+        number: u64,
+        keys: Vec<ConnectionKey>,
+        replaces: Option<SpaceTag>,
+    ) -> Result<Self, SpaceListError> {
+        let account = secret.public();
+        Self::sign_as(account, vec![], secret, tag, number, keys, replaces, false)
+    }
+
+    /// Sort `keys`, validate all fields and public keys, and sign the space list with `secret`, which
+    /// belongs to the last one of `signers`.
+    #[expect(clippy::too_many_arguments, reason = "each is a part of the list")]
+    pub fn sign_as(
+        account: AccountKey,
+        signers: Vec<NextSigner>,
         secret: &AccountSecret,
         tag: SpaceTag,
         number: u64,
         mut keys: Vec<ConnectionKey>,
         replaces: Option<SpaceTag>,
+        adds_only: bool,
     ) -> Result<Self, SpaceListError> {
         if number == 0 || number == u64::MAX {
             return Err(SpaceListError::InvalidNumber(number));
@@ -519,16 +602,21 @@ impl SpaceList {
         for key in &keys {
             validate_ed25519_public(&key.0).map_err(SpaceListError::Crypto)?;
         }
-        let account = secret.public();
-        validate_ed25519_public(&account.0).map_err(SpaceListError::Crypto)?;
-        let body = Self::signable_bytes_parts(account, tag, number, &keys, replaces);
+        if secret.public() != signers.last().map_or(account, |last| last.key) {
+            return Err(SpaceListError::WrongSigner);
+        }
+        verify_signers(account, &signers)?;
+        let body =
+            Self::signable_bytes_parts(account, &signers, tag, number, &keys, replaces, adds_only);
         let sig = secret.sign(DOMAIN_SPACE_LIST, &body);
         Ok(Self {
             account,
+            signers,
             tag,
             number,
             keys,
             replaces,
+            adds_only,
             sig,
         })
     }
@@ -549,14 +637,17 @@ impl SpaceList {
                 return Err(SpaceListError::UnsortedOrDuplicateKey);
             }
         }
+        verify_signers(self.account, &self.signers)?;
         let body = Self::signable_bytes_parts(
             self.account,
+            &self.signers,
             self.tag,
             self.number,
             &self.keys,
             self.replaces,
+            self.adds_only,
         );
-        self.account
+        self.signer()
             .verify(DOMAIN_SPACE_LIST, &body, &self.sig)
             .map_err(SpaceListError::Crypto)?;
         for key in &self.keys {
@@ -566,9 +657,100 @@ impl SpaceList {
     }
 }
 
+/// Whether the account has let the first one sign, and each of them the next one.
+fn verify_signers(account: AccountKey, signers: &[NextSigner]) -> Result<(), SpaceListError> {
+    validate_ed25519_public(&account.0).map_err(SpaceListError::Crypto)?;
+    if signers.len() > MAX_SIGNERS {
+        return Err(SpaceListError::TooManySigners(signers.len()));
+    }
+    let mut before = account;
+    for (place, next) in signers.iter().enumerate() {
+        let domain = match place {
+            0 => DOMAIN_FIRST_SIGNER,
+            _ => DOMAIN_NEXT_SIGNER,
+        };
+        validate_ed25519_public(&next.key.0).map_err(SpaceListError::Crypto)?;
+        (before.verify(domain, &next.key.0, &next.sig)).map_err(SpaceListError::Crypto)?;
+        before = next.key;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_last_key_of_a_whole_chain_signs() {
+        let [account, first, second, other] =
+            [1, 2, 3, 4].map(|n| AccountSecret::from_seed([n; 32]));
+        let chain = [
+            NextSigner::first(&account, first.public()),
+            NextSigner::after(&first, second.public()),
+        ];
+        let key = ConnectionSecret::from_seed([10; 32]).public();
+        let sign = |signers: &[NextSigner], secret: &AccountSecret| {
+            let (account, signers) = (account.public(), signers.to_vec());
+            SpaceList::sign_as(
+                account,
+                signers,
+                secret,
+                SpaceTag([7; 32]),
+                1,
+                vec![key],
+                None,
+                true,
+            )
+        };
+        let list = sign(&chain, &second).unwrap();
+        assert_eq!(list.verify(), Ok(()));
+        let other_kind = SpaceList {
+            adds_only: false,
+            ..list.clone()
+        };
+        assert!(other_kind.verify().is_err());
+        assert_eq!(list.signer(), second.public());
+        assert_eq!(sign(&chain[..1], &first).unwrap().verify(), Ok(()));
+        for secret in [&account, &first, &other] {
+            assert_eq!(sign(&chain, secret), Err(SpaceListError::WrongSigner));
+        }
+
+        // Nobody can leave one out, sign for somebody else, or use the first signature for the second.
+        let wrong = [
+            vec![chain[1]],
+            vec![chain[0], NextSigner::after(&other, second.public())],
+            vec![chain[0], NextSigner::first(&first, second.public())],
+            vec![NextSigner::after(&account, second.public())],
+        ];
+        for signers in wrong {
+            assert!(sign(&signers, &second).is_err());
+            let list = SpaceList {
+                signers,
+                ..list.clone()
+            };
+            assert!(list.verify().is_err());
+        }
+        let shorter = SpaceList {
+            signers: vec![],
+            ..list.clone()
+        };
+        assert!(shorter.verify().is_err());
+
+        let mut long = vec![chain[0]];
+        let secrets: Vec<_> = (0..=MAX_SIGNERS as u8)
+            .map(|n| AccountSecret::from_seed([100 + n; 32]))
+            .collect();
+        let mut before = &first;
+        for next in &secrets {
+            long.push(NextSigner::after(before, next.public()));
+            before = next;
+        }
+        let most = &long[..MAX_SIGNERS];
+        assert!(sign(most, &secrets[MAX_SIGNERS - 2]).is_ok());
+        let count = MAX_SIGNERS + 1;
+        let refused = Err(SpaceListError::TooManySigners(count));
+        assert_eq!(sign(&long[..count], &secrets[MAX_SIGNERS - 1]), refused);
+    }
 
     #[test]
     fn derived_account_keys_differ_across_servers() {

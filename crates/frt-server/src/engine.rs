@@ -427,7 +427,7 @@ enum EngineCmd {
     Protocol {
         caller: ConnectionKey,
         peer_addr: SocketAddr,
-        request: Request,
+        request: Box<Request>,
         wire_in_bytes: u64,
         fair_key: Option<AccountKey>,
         reply: oneshot::Sender<Result<CallOutput, String>>,
@@ -595,7 +595,7 @@ impl ShelfEngine {
             .send(EngineCmd::Protocol {
                 caller,
                 peer_addr,
-                request,
+                request: Box::new(request),
                 wire_in_bytes,
                 fair_key,
                 reply,
@@ -922,7 +922,7 @@ fn run_writer_loop(
                     reply,
                 } => {
                     let (out, ops, cut_off, news, event_opt, acct_delta) =
-                        exec_protocol(&mut shelf, caller, peer_addr, request, wire_in_bytes, ts);
+                        exec_protocol(&mut shelf, caller, peer_addr, *request, wire_in_bytes, ts);
                     batch_disk_ops.extend(ops);
                     batch_cut_off.add(cut_off);
                     if let Some(n) = news {
@@ -1177,10 +1177,10 @@ fn run_writer_loop(
 
 fn cmd_payload_bytes(cmd: &EngineCmd) -> usize {
     match cmd {
-        EngineCmd::Protocol {
-            request: Request::Put(put),
-            ..
-        } => put.bytes.len(),
+        EngineCmd::Protocol { request, .. } => match &**request {
+            Request::Put(put) => put.bytes.len(),
+            _ => 0,
+        },
         _ => 0,
     }
 }

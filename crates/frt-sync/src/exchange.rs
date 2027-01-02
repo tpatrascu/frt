@@ -1176,6 +1176,21 @@ impl Session {
             let taken = self.carry(tx, &meta, epoch, &carried, known, from, authors);
             return taken.map(Handled::Done);
         }
+        if from.is_none() {
+            // The key of a removal may come after it. Nobody would bring the rest of this again.
+            let keys = tx.new_keys()?;
+            let mut payloads = authors.iter().flatten().flat_map(|(_, payloads)| payloads);
+            let lacks_key = payloads.any(|payload| match payload {
+                LogPayload::Governance(op) => {
+                    (op.op.new_tag()).is_some_and(|tag| !keys.contains_key(&tag))
+                }
+                LogPayload::Data(_) => false,
+            });
+            if lacks_key {
+                self.throttled = true;
+                return nothing();
+            }
+        }
         Ok(Handled::More(Box::new(Work {
             from,
             before: meta,
@@ -1397,6 +1412,18 @@ impl Session {
                 return Ok(batch.term == meta.term
                     && batch.last_number() > Some(meta.log_number)
                     && batch.first_number <= meta.log_number + 1
+                    && batch.verify_home(meta.home, self.space).is_ok());
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether these entries are from the home, and something before them is not here yet.
+    pub(crate) fn are_early<T: Tx>(&self, tx: &T, meta: &Meta, entries: &Entries) -> Result<bool> {
+        for batch in &entries.batches {
+            if !is_here(tx, meta, batch)? {
+                return Ok(batch.term == meta.term
+                    && batch.first_number > meta.log_number + 1
                     && batch.verify_home(meta.home, self.space).is_ok());
             }
         }

@@ -84,6 +84,15 @@ pub const MAX_SUPERSEDED_PER_SPACE: usize = 64;
 pub const DOMAIN_ACCOUNT_SEED: &str = "frt v1 box account seed";
 /// Domain separation label for Ed25519 signatures over a [`account::SpaceList`].
 pub const DOMAIN_SPACE_LIST: &str = "frt v1 box space list";
+/// Domain separation label for the signature by which an account lets a key sign the lists of a space.
+pub const DOMAIN_FIRST_SIGNER: &str = "frt v1 box first signer";
+/// Domain separation label for the signature by which such a key names the one that replaces it.
+pub const DOMAIN_NEXT_SIGNER: &str = "frt v1 box next signer";
+/// The most keys that can have signed the lists of a space, one after the other.
+pub const MAX_SIGNERS: usize = 64;
+/// The most spaces with such keys that an account can ever have had. The server never forgets them, or a
+/// key that was replaced would count again.
+pub const MAX_CHAINS: usize = 1_024;
 /// Domain separation label for deriving opaque 32-byte [`StreamId`]s.
 pub const DOMAIN_STREAM_ID: &str = "frt v1 box stream id";
 
@@ -251,8 +260,8 @@ impl fmt::Debug for Signature {
 
 pub use account::{
     AccountError, AccountLimits, AccountOrigin, AccountRecord, AccountSecret, ConnectionSecret,
-    CryptoError, RegistrationPolicy, ServerSecret, SpaceLimits, SpaceList, SpaceListError,
-    validate_contact, validate_ed25519_public,
+    CryptoError, CurrentSigner, NextSigner, RegistrationPolicy, ServerSecret, SpaceLimits,
+    SpaceList, SpaceListError, validate_contact, validate_ed25519_public,
 };
 pub use feed::{Feed, NewsItem};
 pub use message::{

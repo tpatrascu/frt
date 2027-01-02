@@ -358,6 +358,7 @@ impl FdbStore {
                     ("server", DataType::VarBytes),
                     ("left_number", DataType::UInt64),
                     ("left_secs", DataType::UInt64),
+                    ("waits_until", DataType::UInt64),
                     ("memory", DataType::VarBytes),
                 ],
                 1,
@@ -732,6 +733,7 @@ fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize)
                         | "server"
                         | "left_number"
                         | "left_secs"
+                        | "waits_until"
                 ),
             )
         })
@@ -1442,6 +1444,7 @@ impl<'a> FdbTx<'a> {
                     VarBytes(mail.server.encode()),
                     number.map_or(Null, UInt64),
                     secs.map_or(Null, UInt64),
+                    mail.waits_until.map_or(Null, UInt64),
                     VarBytes(mail.memory.clone()),
                 ];
                 self.put(own.mail, &[self.space], others)?;
@@ -1736,7 +1739,15 @@ impl Tx for FdbTx<'_> {
         let Some((_, row)) = self.find_own(self.store.own.mail, &[self.space])? else {
             return Ok(None);
         };
-        let [_, VarBytes(server), number, secs, VarBytes(memory)] = &row[..] else {
+        let [
+            _,
+            VarBytes(server),
+            number,
+            secs,
+            waits_until,
+            VarBytes(memory),
+        ] = &row[..]
+        else {
             return Err(damaged("frt_mail"));
         };
         let left = match (number, secs) {
@@ -1744,9 +1755,15 @@ impl Tx for FdbTx<'_> {
             (&UInt64(number), &UInt64(secs)) => Some((number, secs)),
             _ => return Err(damaged("frt_mail")),
         };
+        let waits_until = match waits_until {
+            Null => None,
+            &UInt64(until) => Some(until),
+            _ => return Err(damaged("frt_mail")),
+        };
         Ok(Some(MailRecord {
             server: Server::decode(server).map_err(|_| damaged("frt_mail"))?,
             left,
+            waits_until,
             memory: memory.clone(),
         }))
     }

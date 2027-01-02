@@ -267,6 +267,8 @@ union Wish {
     SetSpaceName(name: text),
     // A `Server` of frt-sync, or none anymore.
     SetServer(server: bytes?),
+    // `SetSigners` as a `GovOp` of frt-sync.
+    SetSigners(op: bytes),
 }
 
 record DeviceRecord {
@@ -302,6 +304,8 @@ record ServerRecord {
     key: bytes32,
     addresses: [text],
     leaving: bool,
+    // The `Server` of frt-sync.
+    entry: bytes,
 }
 
 // How far a store is with a space that it does not have. See `Stage` in frt-store.
@@ -378,8 +382,8 @@ interface StoreControl @1 {
     SetVisible(visible: bool)
     // The user has chosen another name. This is the new PersonCard.
     SetCard(card: bytes) -> Ok | Refused(reason: text)
-    // The answer to `ListWanted`: a `Register` request of frt-box. None if the person of this computer has not
-    // entered the server.
+    // The answer to `ListWanted`: a `Register` request of frt-box. None if the person of this computer is
+    // not an owner.
     ListSigned(space: u64, id: u32, list: bytes?)
 
     event ChannelClosed(number: u64)
@@ -398,6 +402,9 @@ interface StoreControl @1 {
     // A device wants to be removed, with this LeaveRequest of frt-sync.
     event LeaveAsked(request: bytes)
     // These connections may use the mailbox of the space from now on. `server` is the Server of
-    // frt-sync. The answer is `ListSigned`.
-    event ListWanted(space: u64, id: u32, server: bytes, tag: bytes32, replaces: bytes32?, connections: [bytes32])
+    // frt-sync. With `adds_only`, the store does not know all connections yet, and nobody is taken off the
+    // list. The answer is `ListSigned`.
+    event ListWanted(space: u64, id: u32, server: bytes, tag: bytes32, replaces: bytes32?, number: u64, connections: [bytes32], adds_only: bool)
+    // These owners have to get the key that signs for the `Server`. With `replaces`, a new one.
+    event SignersWanted(space: u64, server: bytes, replaces: bool, owners: [bytes32])
 }

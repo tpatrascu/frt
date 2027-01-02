@@ -10,6 +10,7 @@
 //! into this database (D9). `sync_on_commit = true` is always enforced so anything acknowledged
 //! with `Ok` survives arbitrary crashes or `SIGKILL`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,13 +18,15 @@ use std::sync::Arc;
 use fdb::index::key::encode_scan_bounds;
 use fdb::{ColumnDef, DataType, Database, DbConfig, ExecBatch, IndexId, RowId, TableId, Value};
 use frt_box::{
-    AccountKey, AccountLimits, AccountOrigin, AccountRecord, ConnectionKey, DiskOp, DoneRecord,
-    MAX_GET_BYTES, MAX_GET_PIECES, MAX_RETENTION_MS, Piece, PieceRecord, RegistrationPolicy, Shelf,
-    ShelfLoadError, SpaceRecord, SpaceTag, StreamId, StreamKind, StreamRef,
+    AccountKey, AccountLimits, AccountOrigin, AccountRecord, ConnectionKey, CurrentSigner, DiskOp,
+    DoneRecord, MAX_GET_BYTES, MAX_GET_PIECES, MAX_RETENTION_MS, Piece, PieceRecord,
+    RegistrationPolicy, Shelf, ShelfLoadError, SpaceRecord, SpaceTag, StreamId, StreamKind,
+    StreamRef,
 };
 
 const TABLE_ACCOUNTS: &str = "box_accounts";
 const TABLE_SPACES: &str = "box_spaces";
+const SIGNER_BYTES: usize = 32 + 4 + 32;
 const TABLE_PIECES: &str = "box_pieces";
 const TABLE_DONE: &str = "box_done";
 
@@ -217,6 +220,7 @@ impl MailboxDisk {
                 ColumnDef::new("max_bytes_per_device_hour", DataType::UInt64, false),
                 ColumnDef::new("created_at_ms", DataType::UInt64, false),
                 ColumnDef::new("origin", DataType::Int32, false),
+                ColumnDef::new("signers", DataType::VarBytes, false),
             ],
             vec![0],
         )?;
@@ -234,6 +238,8 @@ impl MailboxDisk {
                 ColumnDef::new("expires_at_ms", DataType::UInt64, true),
                 ColumnDef::new("retired", DataType::Bool, false),
                 ColumnDef::new("began_ms", DataType::UInt64, false),
+                ColumnDef::new("chain", DataType::VarBytes, true),
+                ColumnDef::new("signer_place", DataType::UInt64, false),
             ],
             vec![0],
         )?;
@@ -597,6 +603,40 @@ fn bytes32(table: &'static str, bytes: &[u8]) -> Result<[u8; 32], DiskError> {
     })
 }
 
+/// One after the other: the first key of a chain, how far it has come, and the key there.
+fn encode_signers(signers: &BTreeMap<AccountKey, CurrentSigner>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(signers.len() * SIGNER_BYTES);
+    for (first, current) in signers {
+        out.extend_from_slice(&first.0);
+        out.extend_from_slice(&current.place.to_le_bytes());
+        out.extend_from_slice(&current.key.0);
+    }
+    out
+}
+
+fn decode_signers(bytes: &[u8]) -> Result<BTreeMap<AccountKey, CurrentSigner>, DiskError> {
+    let (signers, rest) = bytes.as_chunks::<SIGNER_BYTES>();
+    let mut out = BTreeMap::new();
+    for signer in signers {
+        let (first, signer) = signer.split_first_chunk::<32>().expect("long enough");
+        let (place, key) = signer.split_first_chunk::<4>().expect("long enough");
+        let current = CurrentSigner {
+            place: u32::from_le_bytes(*place),
+            key: AccountKey(key.try_into().expect("the rest")),
+        };
+        if current.place > 0 {
+            out.insert(AccountKey(*first), current);
+        }
+    }
+    if !rest.is_empty() || out.len() != signers.len() {
+        return Err(DiskError::CorruptRow {
+            table: TABLE_ACCOUNTS,
+            detail: "invalid signers column".into(),
+        });
+    }
+    Ok(out)
+}
+
 fn encode_account_row(rec: &AccountRecord) -> Vec<Value> {
     let origin = match rec.origin {
         AccountOrigin::Admin => 0i32,
@@ -617,6 +657,7 @@ fn encode_account_row(rec: &AccountRecord) -> Vec<Value> {
         Value::UInt64(rec.limits.max_bytes_per_device_hour),
         Value::UInt64(rec.created_at_ms),
         Value::Int32(origin),
+        Value::VarBytes(encode_signers(&rec.signers)),
     ]
 }
 
@@ -633,6 +674,7 @@ fn decode_account_row(row: &[Value]) -> Result<AccountRecord, DiskError> {
         Value::UInt64(max_bytes_per_device_hour),
         Value::UInt64(created_at_ms),
         Value::Int32(origin_i),
+        Value::VarBytes(signers),
     ] = row
     else {
         return Err(DiskError::CorruptRow {
@@ -680,6 +722,7 @@ fn decode_account_row(row: &[Value]) -> Result<AccountRecord, DiskError> {
         },
         created_at_ms: *created_at_ms,
         origin,
+        signers: decode_signers(signers)?,
     })
 }
 
@@ -700,6 +743,11 @@ fn encode_space_row(rec: &SpaceRecord) -> Vec<Value> {
         },
         Value::Bool(rec.retired),
         Value::UInt64(rec.began_ms),
+        match rec.chain {
+            Some(first) => Value::VarBytes(first.0.to_vec()),
+            None => Value::Null,
+        },
+        Value::UInt64(rec.signer_place.into()),
     ]
 }
 
@@ -714,6 +762,8 @@ fn decode_space_row(row: &[Value]) -> Result<SpaceRecord, DiskError> {
         expires_v,
         Value::Bool(retired),
         Value::UInt64(began_ms),
+        chain_v,
+        Value::UInt64(signer_place),
     ] = row
     else {
         return Err(DiskError::CorruptRow {
@@ -741,9 +791,20 @@ fn decode_space_row(row: &[Value]) -> Result<SpaceRecord, DiskError> {
             });
         }
     };
+    let wrong = |detail: &str| DiskError::CorruptRow {
+        table: TABLE_SPACES,
+        detail: detail.into(),
+    };
+    let chain = match chain_v {
+        Value::Null => None,
+        Value::VarBytes(b) => Some(AccountKey(bytes32(TABLE_SPACES, b)?)),
+        _ => return Err(wrong("invalid chain column")),
+    };
     Ok(SpaceRecord {
         space_id: *space_id,
         account: AccountKey(bytes32(TABLE_SPACES, acct_b)?),
+        chain,
+        signer_place: u32::try_from(*signer_place).map_err(|_| wrong("invalid signer_place"))?,
         tag: SpaceTag(bytes32(TABLE_SPACES, tag_b)?),
         list_number: *list_number,
         began_ms: *began_ms,
@@ -827,8 +888,8 @@ mod tests {
     use super::*;
     use frt_box::{
         AccountSecret, ConnectionSecret, DoneOutcome, DoneRequest, GetOutcome, GetRequest,
-        ListOutcome, ListRequest, MAX_MESSAGE_BYTES, PutOutcome, PutRequest, RegisterOutcome,
-        SpaceList,
+        ListOutcome, ListRequest, MAX_MESSAGE_BYTES, NextSigner, PutOutcome, PutRequest,
+        RegisterOutcome, SpaceList,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -857,6 +918,17 @@ mod tests {
         let stream_wrap = StreamRef::for_device(StreamId::derive(tag1, "wrap", &[3]), eva);
 
         let big_payload = vec![0xab; MAX_MESSAGE_BYTES];
+        // A chain that has come to its second key.
+        let secrets = [5, 6].map(|n| AccountSecret::from_seed([n; 32]));
+        let chain = [
+            NextSigner::first(&acct, secrets[0].public()),
+            NextSigner::after(&secrets[0], secrets[1].public()),
+        ];
+        let sign = |place: usize, tag, number, keys, before| {
+            let (signers, secret) = (chain[..place].to_vec(), &secrets[place - 1]);
+            let id = acct.public();
+            SpaceList::sign_as(id, signers, secret, tag, number, keys, before, false).unwrap()
+        };
 
         {
             let mut disk = MailboxDisk::open(&dir).unwrap();
@@ -867,7 +939,7 @@ mod tests {
                 .unwrap();
             disk.commit_ops(&ops).unwrap();
 
-            let list = SpaceList::sign(&acct, tag1, 1, vec![ana, bob, eva], None).unwrap();
+            let list = sign(1, tag1, 1, vec![ana, bob, eva], None);
             let reg = shelf.register(list, 1_100);
             assert_eq!(reg.outcome, RegisterOutcome::Ok);
             disk.commit_ops(&reg.disk_ops).unwrap();
@@ -930,7 +1002,7 @@ mod tests {
             assert_eq!(disk.total_commits(), 3);
 
             // Epoch rotation replacing tag1 with tag2 (removes bob, keeps ana & eva).
-            let list2 = SpaceList::sign(&acct, tag2, 2, vec![ana, eva], Some(tag1)).unwrap();
+            let list2 = sign(2, tag2, 2, vec![ana, eva], Some(tag1));
             let reg2 = shelf.register(list2, 1_300);
             assert_eq!(reg2.outcome, RegisterOutcome::Ok);
             disk.commit_ops(&reg2.disk_ops).unwrap();

@@ -151,8 +151,10 @@ A connection of its own (`ALPN frt/box/1`) from the device to the server. iroh p
 CreateAccount(account_key, contact?) -> Ok | Refused | LimitReached
   // Only when open registration is enabled; per-IP rate limit and global cap apply
 
-Register(list)                       -> Ok | Refused | LimitReached
-  // SpaceList { account, tag, number, keys: [connection key], replaces: tag? }, signed
+Register(list)                       -> Ok | Added | Refused | Outdated(number) | Unlisted | LimitReached
+  // SpaceList { account, signers: [key and signature], tag, number, keys: [connection key], replaces: tag?, adds_only }
+  // The account signs the first signer, each signer the next one, and the last one the list (D13)
+  // With adds_only, nobody is taken off the list for the same tag
 
 Hello(tag)                           -> Welcome(your address, limits) | Unknown
 List(tag, have: [(stream, number)])  -> position, [(stream, first, last)]
@@ -191,6 +193,7 @@ event Behind(tag)                    // no more news of this tag until the next 
 | **D10** | **The server sends small pieces along with the news, and a device confirms all streams at once with a position,** at most every 30 s. Accepted on 2027-01-01 | With `Get` and `Done` for each change and device, 1,000 devices make 2,000 calls for one change. An account may make 500 per second, so that is one change every 4 s | Higher limits. Then the calls of one large team slow down all others |
 | **D11** | **A device encrypts each piece as a whole before `Put`,** with a key made from the epoch key that belongs to the tag. Tag, stream and number are checked with it. The same piece always becomes the same bytes: the nonce is a keyed hash of stream, number and contents. Proposed on 2027-01-02 | Otherwise the disk would hold names, keys of persons and addresses of devices, and the headers of changes. Any member may bring a piece, so with a random nonce the server would keep two copies of the same one as two different contents. And it cannot pass off a piece as another one | Encrypt only contacts, receipts and name cards. Less work per change, but the headers still say who writes how much, and each new kind of message is one more that can be forgotten |
 | **D12** | **An invitation lets one new device into the relay.** The pass is computed from the secret of the invitation, and the inviting device gives the server only its hash, with `Pass`. It counts for the first connection key that shows it, and ends when that key is on a list, when the invitation ends or is withdrawn, or after 7 days. Proposed on 2027-01-02 | The key of the new device is on no list before it has joined, and nobody can know it earlier. Without a pass, joining would only work in one local network, or with an open port. From the pass, nobody can compute the secret, so the server cannot join with it | The new device shows its key first, and the inviting person enters it. That is a second message between two people for each invitation |
+| **D13** | **Every owner can sign the list of devices, and the key for it is replaced by itself when somebody is no longer an owner.** Decided on 2027-01-02 | At first, only the person who had entered the server could sign. If another owner removed somebody, the server helped nobody until a computer of the first person was on | A key of each owner on the server. Then it would know how many owners there are, and would have to be told of each change |
 
 ## 5. A — Mailbox without a network
 

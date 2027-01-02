@@ -6,6 +6,7 @@ mod common;
 
 use common::sides::*;
 use common::*;
+use frt_broker::person::Person;
 use frt_broker::{Broker, CannotUse, ServerState};
 use frt_server::RunningServer;
 use frt_server::config::ServerConfig;
@@ -13,7 +14,11 @@ use frt_server::engine::EngineStats;
 use frt_store::outside::Stage;
 use frt_store::own::Role;
 use frt_store::sync::Decision;
+use frt_sync::crypto::SpaceTag;
+use frt_sync::decide::Wish;
 use frt_sync::identity::Invitation;
+use frt_sync::server::Server;
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -130,6 +135,11 @@ fn write_and_bring(b: &Broker, side: &Side, server: &TestServer) {
 
 /// A space that this one has made, with the server and all the others in it. All are off again.
 fn team<const N: usize>(tag: &str, home: usize) -> ([Side; N], TestServer) {
+    team_of(tag, home, home)
+}
+
+/// The same, but `boss` is an owner too, and enters the server.
+fn team_of<const N: usize>(tag: &str, home: usize, boss: usize) -> ([Side; N], TestServer) {
     let server = TestServer::new(tag);
     let mut sides = homes(tag, [true; N]);
     server.name_to(&mut sides);
@@ -139,19 +149,26 @@ fn team<const N: usize>(tag: &str, home: usize) -> ([Side; N], TestServer) {
     assert!(state(b, &sides[home]).is_none());
     let wrong = b.set_server(db, SPACE, "no such code").unwrap();
     assert!(matches!(wrong, Err(CannotUse::Code(_))), "{wrong:?}");
-    let decision = b.set_server(db, SPACE, &server.code).unwrap().unwrap();
-    assert!(matches!(decision, Decision::Saved { .. }), "{decision:?}");
-    until_later("the server knows the space", || {
-        state(b, &sides[home]).is_some_and(|it| it.is_ready)
-    });
-    for n in (0..N).filter(|&n| n != home) {
-        let text = b.invite(db, SPACE, "Family", Role::Writer).unwrap().text;
-        let named = Invitation::from_text(&text).unwrap().server.unwrap();
-        assert_eq!(named.key.0, server.server().server_key.0);
+    let join = |n: usize, role| {
+        let text = b.invite(db, SPACE, "Family", role).unwrap().text;
         brokers[n].join(&text).unwrap().unwrap();
         until_later("joined", || {
             brokers[n].away(db).unwrap().get(&SPACE) == Some(&Stage::Joined)
         });
+        Invitation::from_text(&text).unwrap().server
+    };
+    if boss != home {
+        assert!(join(boss, Role::Owner).is_none());
+    }
+    let decision = brokers[boss].set_server(db, SPACE, &server.code);
+    let decision = decision.unwrap().unwrap();
+    assert!(matches!(decision, Decision::Saved { .. }), "{decision:?}");
+    until_later("the server knows the space", || {
+        state(b, &sides[home]).is_some_and(|it| it.is_ready)
+    });
+    for n in (0..N).filter(|&n| n != home && n != boss) {
+        let named = join(n, Role::Writer).unwrap();
+        assert_eq!(named.key.0, server.server().server_key.0);
     }
     for (b, side) in brokers.iter().zip(&sides) {
         until_later("all know each other and the server", || {
@@ -283,6 +300,80 @@ fn a_new_key_waits_for_whoever_stays_and_not_for_whoever_was_removed() {
     });
     e.shutdown();
     assert!(eva.have().epoch > before.epoch);
+}
+
+/// What the log says about the server.
+fn entry(b: &Broker, side: &Side) -> Server {
+    let state = b.space_state(side.db, SPACE).unwrap();
+    Server::decode(&state.server.unwrap().entry).unwrap()
+}
+
+/// Bob has entered the server, and is off when Ana removes Eva. Later he is no longer an owner.
+#[test]
+fn every_owner_can_tell_the_server_who_belongs_to_the_space() {
+    let ([ana, bob, eva], server) = team_of("owners", 0, 1);
+    let (a, b) = (ana.open(), bob.open());
+    let [hers, his] = [&a, &b].map(|broker| broker.person().unwrap());
+    until_later("both have the key", || {
+        let both = |broker, side| {
+            entry(broker, side)
+                .copies
+                .keys()
+                .eq([hers, his].iter().collect::<BTreeSet<_>>())
+        };
+        both(&a, &ana) && both(&b, &bob)
+    });
+    let e = eva.open();
+    let evas = e.person().unwrap();
+    e.shutdown();
+    let first = entry(&b, &bob);
+    b.shutdown();
+
+    a.remove_member(ana.db, SPACE, evas).unwrap();
+    write(&a, 1, 5);
+    until_later("the server knows the new name", || {
+        is_quiet(&server) && state(&a, &ana).is_some_and(|it| it.is_ready)
+    });
+    assert_eq!(entry(&a, &ana).signers, first.signers);
+    a.shutdown();
+    let b = bob.open();
+    until_later("Bob has it", || visible(&b) == 5);
+    b.shutdown();
+    let e = eva.open();
+    until_later("the server does not know Eva", || {
+        state(&e, &eva).is_some_and(|it| it.reachable && !it.is_ready)
+    });
+    e.shutdown();
+
+    // Nobody has to do anything for the next key.
+    let a = ana.open();
+    let role = Role::Writer;
+    let decision = a.govern(ana.db, SPACE, Wish::SetRole { person: his, role });
+    assert!(
+        matches!(decision, Ok(Decision::Saved { .. })),
+        "{decision:?}"
+    );
+    until_later("only Ana has the next key", || {
+        let next = entry(&a, &ana);
+        next.signers.len() == 2 && next.copies.keys().eq([&hers])
+    });
+    let next = entry(&a, &ana);
+    let signs = |side: &Side, server: &Server| {
+        let person = Person::open(&side.home.0.join("broker"), false).unwrap();
+        let list = person.mailbox_list(server, SpaceTag([1; 32]), None, &[], false, 1);
+        list.is_some()
+    };
+    assert!(signs(&ana, &next) && !signs(&bob, &next) && signs(&bob, &first));
+    write(&a, 100, 7);
+    until_later("the server knows the next key", || {
+        is_quiet(&server) && state(&a, &ana).is_some_and(|it| it.is_ready)
+    });
+    a.shutdown();
+    // He still is a member.
+    let b = bob.open();
+    until_later("Bob has all of it", || visible(&b) == 12);
+    assert_eq!(entry(&b, &bob), next);
+    b.shutdown();
 }
 
 #[test]

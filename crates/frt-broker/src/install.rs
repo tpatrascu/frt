@@ -40,7 +40,7 @@ use crate::{
         BrokerLoop, InitialBrokerState, LOOP_TIMEOUT, Launch, LoopControl, Management, PairNews,
         StoreStatus, SyncSettings,
     },
-    sharing::WantedList,
+    sharing::{WantedList, WantedSigners},
     shell::{Shows, Ui, UiThread},
     shell_proto::GrantInfo,
     spaces::{Directory, Spaces},
@@ -115,6 +115,8 @@ pub(crate) enum Work {
     },
     /// Say who may use the mailbox of a space.
     SignList(Box<WantedList>),
+    /// See to it that exactly the owners of a space can do that.
+    RenewSigners(Box<WantedSigners>),
     /// It is open. Now it needs its rights.
     StoreOpened {
         db: DatabaseId,
@@ -654,6 +656,11 @@ impl Manager {
                 Work::SignList(wanted) => {
                     if let Err(e) = self.sign_list(*wanted) {
                         eprintln!("frt-broker: the list for a server: {e}");
+                    }
+                }
+                Work::RenewSigners(wanted) => {
+                    if let Err(e) = self.renew_signers(&wanted) {
+                        eprintln!("frt-broker: the key for a server: {e}");
                     }
                 }
                 Work::KeepWeight(process) => {

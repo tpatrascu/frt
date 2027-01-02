@@ -483,6 +483,7 @@ impl World {
                 // Nobody has a server.
                 | SyncEvent::Mail { .. }
                 | SyncEvent::ListWanted { .. }
+                | SyncEvent::SignersWanted { .. }
                 | SyncEvent::State { .. } => {}
                 // In these worlds, everybody is in the space from the beginning.
                 SyncEvent::SpaceGone { .. }

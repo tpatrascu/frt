@@ -24,7 +24,7 @@ use frt_sync::exchange::{Handled, Outgoing, Session, Work};
 use frt_sync::governance::{DeviceRecord, GovOp, LogPayload};
 use frt_sync::identity::{INVITATION_SECS, Invitation, JoinRequest};
 use frt_sync::join::{NewInvitation, create_invitation};
-use frt_sync::mail::ToMail;
+use frt_sync::mail::{SignersDue, ToMail};
 use frt_sync::message::{
     Have, JoinResponse, LeaveRequest, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
 };
@@ -142,6 +142,9 @@ pub enum SyncEvent {
     /// The server has to hear who may use it. Somebody with the key of the person signs it, see
     /// [`Store::list_signed`](crate::store::Store::list_signed).
     ListWanted { space: u64, list: Box<WantedList> },
+    /// The key that signs for the server of a space has to be changed. Somebody with the key of the person
+    /// decides it, with [`Wish::SetSigners`].
+    SignersWanted { space: u64, due: Box<SignersDue> },
     /// A problem of this device. The store tries again by itself. The text can contain private data.
     Failed { space: u64, reason: String },
 }
@@ -384,7 +387,7 @@ impl Space {
     /// The same, or when the service has to hear what there is for the mailbox. That changes nothing
     /// for other devices.
     fn next_with_mail(&self) -> Option<u64> {
-        self.next().into_iter().chain(self.mail.due).min()
+        self.next().into_iter().chain(self.mail.next()).min()
     }
 }
 
@@ -1554,7 +1557,7 @@ impl Exchange {
             } else {
                 BTreeMap::new()
             };
-            if is_due(space.mail.due) {
+            if is_due(space.mail.next()) {
                 self.tell_mail(working, number);
             }
             let Some(space) = working.spaces.get_mut(&number) else {

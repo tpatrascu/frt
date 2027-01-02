@@ -50,7 +50,9 @@ use crate::server::Server;
 use crate::snapshot::{
     Answer, FrameHook, SnapshotDonor, SnapshotReceiver, accepted_package, open_package,
 };
-use crate::tx::{EpochRecord, InviteRecord, Meta, Origin, OutboxEntry, OutboxState, Records, Tx};
+use crate::tx::{
+    EpochRecord, InviteRecord, MailRecord, Meta, Origin, OutboxEntry, OutboxState, Records, Tx,
+};
 use crate::tx_fdb::{
     FdbStore, decode_device_row, decode_member_row, decode_meta_row, decode_outbox_row,
     decode_seen_row, row_from_fdb,
@@ -850,6 +852,14 @@ fn build_installed_records(
                 space_tag: tag,
             },
         )]),
+        mail: donor_meta.server.clone().map(|server| {
+            Some(MailRecord {
+                server,
+                left: None,
+                waits_until: Some(0),
+                memory: Vec::new(),
+            })
+        }),
         ..Records::default()
     }
 }

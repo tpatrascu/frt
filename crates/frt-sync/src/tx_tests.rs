@@ -27,7 +27,7 @@ use crate::schema::{
     Column, ColumnNo, ColumnType, IndexNo, MAX_INDEX_ENTRY_BYTES, Schema, Table, TableNo,
     UniqueIndex,
 };
-use crate::server::{Purpose, SealedAccount, Server, ServerKey};
+use crate::server::{Server, example};
 use crate::test_tables::{
     NOTE, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
 };
@@ -138,19 +138,15 @@ fn meta(next_number: u64) -> Meta {
 }
 
 fn server() -> Server {
-    let key = ServerKey(PersonSecret::from_seed([8; 32]).public().0);
-    Server {
-        key,
-        addresses: vec!["192.0.2.1:7843".into()],
-        purpose: Purpose::Mailbox,
-        account: SealedAccount::from_bytes([4; 72]),
-    }
+    let owners = [1, 2].map(|seed| PersonSecret::from_seed([seed; 32]).public());
+    example(&owners, [8; 32])
 }
 
 fn left_mail() -> MailRecord {
     MailRecord {
         server: server(),
         left: Some((3, 1_700_000_000)),
+        waits_until: Some(7),
         memory: vec![],
     }
 }
@@ -222,6 +218,7 @@ fn start() -> (Vec<RowChange>, Records) {
         mail: Some(Some(MailRecord {
             server: server(),
             left: None,
+            waits_until: None,
             memory: vec![1, 2, 3],
         })),
     };

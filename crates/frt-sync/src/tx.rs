@@ -188,6 +188,10 @@ pub struct MailRecord {
     /// When the server was removed from the space: the last number of the log then, and the Unix time
     /// in seconds.
     pub left: Option<(u64, u64)>,
+    /// Until then, this device leaves it to others to tell the server about the space first, because it
+    /// does not know all its names: a Unix time in seconds. 0 if it has just joined and nobody has asked
+    /// yet.
+    pub waits_until: Option<u64>,
     /// What the mailbox has to remember. Only the sync service reads it.
     pub memory: Vec<u8>,
 }

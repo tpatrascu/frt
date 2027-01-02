@@ -1007,7 +1007,8 @@ impl Member<'_> {
             meta.epoch,
             tx.members()?,
             tx.devices()?,
-        ))
+        )
+        .with_server(meta.server.clone()))
     }
 
     /// The members as they will be once the home has taken the own decisions that still wait for

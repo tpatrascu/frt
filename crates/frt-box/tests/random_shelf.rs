@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use frt_box::account::{
     AccountLimits, AccountOrigin, AccountRecord, AccountSecret, ConnectionSecret,
-    DEFAULT_MAX_KEYS_PER_SPACE, DEFAULT_SPACE_BYTES, RegistrationPolicy, SpaceList,
+    DEFAULT_MAX_KEYS_PER_SPACE, DEFAULT_SPACE_BYTES, NextSigner, RegistrationPolicy, SpaceList,
 };
 use frt_box::feed::{Batch, Feed, NewsItem, Told};
 use frt_box::message::{
@@ -504,6 +504,10 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
     let mut all_known_tags: Vec<SpaceTag> = Vec::new();
     let mut old_lists: Vec<SpaceList> = Vec::new();
 
+    // Who can sign for the spaces that have keys of their own, by the name.
+    let mut chains: BTreeMap<SpaceTag, Chain> = BTreeMap::new();
+    let mut secrets = (1u64..).map(|n| AccountSecret::from_seed(make_tag(!seed, n).0));
+
     // Register 1 initial space per account.
     for a in 0..acct_count {
         let count = rng.range(2, num_devices as u64) as usize;
@@ -516,7 +520,13 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
         }
         let tag = make_tag(seed, tag_counter);
         tag_counter += 1;
-        let list = SpaceList::sign(&pool.accounts[a], tag, 1, keys.clone(), None).unwrap();
+        let account = &pool.accounts[a];
+        if rng.chance(1, 2) {
+            let first = secrets.next().unwrap();
+            let signers = vec![NextSigner::first(account, first.public())];
+            chains.insert(tag, (signers, vec![first]));
+        }
+        let list = sign_any(account, chains.get(&tag), tag, 1, keys.clone(), None, false);
         let res = shelf.register(list.clone(), now_ms);
         assert_eq!(res.outcome, RegisterOutcome::Ok);
         mirror.apply(&res.disk_ops);
@@ -786,7 +796,10 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                     // Replay an older list -> MUST be refused!
                     let replay = old_lists[rng.below(old_lists.len())].clone();
                     let res = shelf.register(replay, now_ms);
-                    assert_eq!(res.outcome, RegisterOutcome::Refused);
+                    assert!(matches!(
+                        res.outcome,
+                        RegisterOutcome::Refused | RegisterOutcome::Outdated(_)
+                    ));
                     mirror.apply(&res.disk_ops);
                     check_mirror_sync(seed, &shelf, &mirror);
                 } else if !active_heads.is_empty() {
@@ -818,8 +831,20 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                         old_tag
                     };
                     let replaces = if do_replace { Some(old_tag) } else { None };
-                    let list = SpaceList::sign(&pool.accounts[a], new_tag, new_num, keys, replaces)
-                        .unwrap();
+                    let account = &pool.accounts[a];
+                    let before_it = chains.get(&old_tag).cloned();
+                    let mut chain = before_it.clone();
+                    let grows = rng.chance(1, 4);
+                    if let Some((signers, all)) = chain.as_mut().filter(|_| grows) {
+                        let next = secrets.next().unwrap();
+                        signers.push(NextSigner::after(all.last().unwrap(), next.public()));
+                        all.push(next);
+                    }
+                    let adds_only = rng.chance(1, 3);
+                    let signers = chain.as_ref();
+                    let list = sign_any(
+                        account, signers, new_tag, new_num, keys, replaces, adds_only,
+                    );
                     let before = mirror.clone();
                     let res = shelf.register(list.clone(), now_ms);
                     mirror.apply(&res.disk_ops);
@@ -848,8 +873,27 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                             );
                         }
                     }
+                    if let (true, Some(chain)) = (is_ok(res.outcome), chain) {
+                        // Somebody still has the key from before, and must not be able to do anything.
+                        for tag in [old_tag, new_tag].into_iter().filter(|_| grows) {
+                            let keys = pool.devices[..2].to_vec();
+                            let old = before_it.as_ref();
+                            let most = u64::MAX - 1;
+                            let list = sign_any(account, old, tag, most, keys, None, false);
+                            let res = shelf.register(list, now_ms);
+                            assert_eq!(res.outcome, RegisterOutcome::Refused, "seed {seed}");
+                            assert!(res.disk_ops.is_empty(), "seed {seed}");
+                        }
+                        chains.insert(new_tag, chain);
+                    }
                     if is_ok(res.outcome) {
-                        active_heads[idx] = (a, new_tag, new_num, list.keys.clone());
+                        let mut should: BTreeSet<_> = list.keys.iter().copied().collect();
+                        if adds_only && !do_replace {
+                            should.extend(keys_before);
+                        }
+                        let keys = mirror.spaces[&new_tag].keys.clone();
+                        assert!(keys.iter().eq(&should), "seed {seed}");
+                        active_heads[idx] = (a, new_tag, new_num, keys);
                         if do_replace {
                             all_known_tags.push(new_tag);
                         }
@@ -1187,6 +1231,30 @@ fn run_random_suite(runs: u64) {
             });
         }
     });
+}
+
+/// The keys that can sign for a space, one after the other.
+type Chain = (Vec<NextSigner>, Vec<AccountSecret>);
+
+/// By the last key of the chain, or by the account if the space has no keys of its own.
+fn sign_any(
+    account: &AccountSecret,
+    chain: Option<&Chain>,
+    tag: SpaceTag,
+    number: u64,
+    keys: Vec<ConnectionKey>,
+    replaces: Option<SpaceTag>,
+    adds_only: bool,
+) -> SpaceList {
+    let (signers, last) = match chain {
+        Some((signers, secrets)) => (signers.clone(), secrets.last().unwrap()),
+        None => (vec![], account),
+    };
+    let account = account.public();
+    SpaceList::sign_as(
+        account, signers, last, tag, number, keys, replaces, adds_only,
+    )
+    .unwrap()
 }
 
 fn is_ok(outcome: RegisterOutcome) -> bool {
@@ -1650,7 +1718,10 @@ fn remove_account_and_delete_space_prevent_replay_and_isolate_others() {
     mirror.apply(&reg.disk_ops);
 
     let mut rebuilt = mirror.rebuild(RegistrationPolicy::default());
-    assert_eq!(rebuilt.register(list1, 6).outcome, RegisterOutcome::Refused);
+    assert_eq!(
+        rebuilt.register(list1, 6).outcome,
+        RegisterOutcome::Outdated(2)
+    );
     // The server stopped before it had deleted the pieces, and goes on after the start.
     assert_eq!(rebuilt.tidy(9).len(), 1);
     assert_eq!(rebuilt.total_bytes_used(), b"team2".len() as u64);

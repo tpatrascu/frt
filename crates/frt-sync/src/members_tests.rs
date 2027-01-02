@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::change::{Change, Step};
 use crate::contact::Contact;
 use crate::crypto::{ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag};
+use crate::decide::{Decided, Draft, Wish};
 use crate::envelope::WrappedKey;
 use crate::errors::{Error, Result};
 use crate::exchange::{Outgoing, Session};
@@ -169,6 +170,22 @@ impl<'a> Net<'a> {
     }
 
     /// Only for people whose device has the same number.
+    /// The home decides it, and everybody hears of it.
+    fn enter_server(&mut self, server: &crate::server::Server) {
+        let wish = Wish::SetServer {
+            server: Some(server.clone()),
+        };
+        let who = person(self.people[HOME]);
+        let (session, tx) = (&mut self.sessions[HOME], &mut self.txs[HOME]);
+        let draft = Draft::new(session, tx, &wish).unwrap();
+        let signed = draft.sign(&who);
+        let Decided::Saved(outgoing) = draft.save(session, tx, signed).unwrap() else {
+            panic!("nobody else decides anything");
+        };
+        self.post(HOME, outgoing);
+        self.settle();
+    }
+
     pub(crate) fn remove(&mut self, by: usize, target: usize) -> Result<RemovalOutcome> {
         self.remove_person(by, target)
     }
@@ -701,6 +718,9 @@ fn an_owner_that_is_not_the_home_has_to_wait_for_it() {
     let mut net = Net::new(&schema, &[Owner, Owner, Writer]);
     net.add_empty(3);
     net.add_empty(4);
+    let owners = [HOME, 1].map(|owner| person(owner).public());
+    let server = crate::server::example(&owners, [8; 32]);
+    net.enter_server(&server);
     let request = net.invite(1, 3);
     for _ in 0..2 {
         let answer = net.redeem(1, &request).response;
@@ -732,6 +752,9 @@ fn an_owner_that_is_not_the_home_has_to_wait_for_it() {
     // The owner gives the copy, although it is not the home.
     let (others, joiner) = net.txs.split_at_mut(3);
     join_in_memory(&others[1], &mut joiner[0], &schema, &secret(3), &answer).unwrap();
+    // It knows that the server was there before it.
+    let mail = net.txs[3].mail().unwrap().unwrap();
+    assert_eq!((mail.server, mail.waits_until), (server, Some(0)));
     net.local(3, insert(1, "a"));
     net.meet(3, HOME);
     net.meet(1, HOME);

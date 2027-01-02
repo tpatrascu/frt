@@ -7,11 +7,11 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use crate::account::{SpaceLimits, SpaceList, validate_contact};
+use crate::account::{NextSigner, SpaceLimits, SpaceList, validate_contact};
 use crate::{
     AccountKey, ConnectionKey, MAX_CONTACT_BYTES, MAX_GET_BYTES, MAX_GET_PIECES, MAX_LIST_HAVE,
     MAX_LIST_KEYS, MAX_LIST_STREAMS, MAX_MESSAGE_BYTES, MAX_NEWS_PIECE_BYTES, MAX_NEWS_PIECES,
-    MAX_VARIANTS_PER_NUMBER, Signature, SpaceTag, StreamId, StreamKind, StreamRef,
+    MAX_SIGNERS, MAX_VARIANTS_PER_NUMBER, Signature, SpaceTag, StreamId, StreamKind, StreamRef,
 };
 
 /// Maximum wire bytes of any single encoded client [`Request`].
@@ -144,6 +144,9 @@ pub enum RegisterOutcome {
     /// They do not get what the others have confirmed before, so somebody has to bring it again.
     Added,
     Refused,
+    /// This key may sign, but the last list had this number, which is not lower. Perhaps whoever signed
+    /// it knows more.
+    Outdated(u64),
     LimitReached,
     /// The list for the next name has a device that is not in the list for the name before it, so this
     /// device could not fetch the key for the next one. Perhaps another computer of the account has
@@ -425,6 +428,11 @@ impl Request {
             }
             Request::Register(list) => {
                 body.bytes(&list.account.0);
+                body.length(list.signers.len());
+                for signer in &list.signers {
+                    body.bytes(&signer.key.0);
+                    body.bytes(&signer.sig.0);
+                }
                 body.bytes(&list.tag.0);
                 body.u64(list.number);
                 body.length(list.keys.len());
@@ -438,6 +446,7 @@ impl Request {
                     }
                     None => body.byte(0),
                 }
+                body.byte(u8::from(list.adds_only));
                 body.bytes(&list.sig.0);
                 1u16
             }
@@ -526,6 +535,11 @@ fn decode_create_account(body: &mut Reader<'_>) -> Result<CreateAccountRequest, 
 
 fn decode_space_list(body: &mut Reader<'_>) -> Result<SpaceList, Malformed> {
     let account = AccountKey(body.array()?);
+    let signers = body.list(MAX_SIGNERS, KEY_LEN + SIG_LEN, |r| {
+        let key = AccountKey(r.array()?);
+        let sig = Signature(r.array::<SIG_LEN>()?);
+        Ok(NextSigner { key, sig })
+    })?;
     let tag = SpaceTag(body.array()?);
     let number = check_piece_number(body.u64()?)?;
     let keys = body.list(MAX_LIST_KEYS, KEY_LEN, |r| Ok(ConnectionKey(r.array()?)))?;
@@ -545,13 +559,20 @@ fn decode_space_list(body: &mut Reader<'_>) -> Result<SpaceList, Malformed> {
         }
         other => return Err(Malformed::InvalidOptionTag(other)),
     };
+    let adds_only = match body.byte()? {
+        0 => false,
+        1 => true,
+        other => return Err(Malformed::InvalidOptionTag(other)),
+    };
     let sig = Signature(body.array::<SIG_LEN>()?);
     Ok(SpaceList {
         account,
+        signers,
         tag,
         number,
         keys,
         replaces,
+        adds_only,
         sig,
     })
 }
@@ -632,13 +653,18 @@ impl Response {
                 0u16
             }
             Response::Register(outcome) => {
-                body.byte(match outcome {
+                let case = match outcome {
                     RegisterOutcome::Ok => 0,
                     RegisterOutcome::Refused => 1,
                     RegisterOutcome::LimitReached => 2,
                     RegisterOutcome::Added => 3,
                     RegisterOutcome::Unlisted => 4,
-                });
+                    RegisterOutcome::Outdated(_) => 5,
+                };
+                body.byte(case);
+                if let RegisterOutcome::Outdated(number) = outcome {
+                    body.u64(*number);
+                }
                 1u16
             }
             Response::Hello(outcome) => {
@@ -770,6 +796,7 @@ impl Response {
                 2 => RegisterOutcome::LimitReached,
                 3 => RegisterOutcome::Added,
                 4 => RegisterOutcome::Unlisted,
+                5 => RegisterOutcome::Outdated(check_piece_number(body.u64()?)?),
                 other => return Err(Malformed::UnknownCase(u16::from(other))),
             }),
             2 => Response::Hello(decode_hello_outcome(&mut body)?),
@@ -967,7 +994,11 @@ mod tests {
     use crate::account::{AccountLimits, AccountSecret, ConnectionSecret};
 
     fn sample_requests() -> Vec<Request> {
-        let acct = AccountSecret::from_seed([1; 32]);
+        let [acct, first, second] = [1, 11, 12].map(|n| AccountSecret::from_seed([n; 32]));
+        let signers = vec![
+            NextSigner::first(&acct, first.public()),
+            NextSigner::after(&first, second.public()),
+        ];
         let k1 = ConnectionSecret::from_seed([2; 32]).public();
         let k2 = ConnectionSecret::from_seed([3; 32]).public();
         let tag = SpaceTag([4; 32]);
@@ -987,6 +1018,19 @@ mod tests {
                 contact: Some("ops@example.com".into()),
             }),
             Request::Register(SpaceList::sign(&acct, tag, 7, vec![k1, k2], Some(old)).unwrap()),
+            Request::Register(
+                SpaceList::sign_as(
+                    acct.public(),
+                    signers,
+                    &second,
+                    tag,
+                    8,
+                    vec![k1],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
             Request::Hello(HelloRequest { tag }),
             Request::List(ListRequest { tag, have }),
             Request::Put(PutRequest {
@@ -1032,6 +1076,7 @@ mod tests {
             Response::Register(RegisterOutcome::LimitReached),
             Response::Register(RegisterOutcome::Added),
             Response::Register(RegisterOutcome::Unlisted),
+            Response::Register(RegisterOutcome::Outdated(77)),
             Response::Hello(HelloOutcome::Unknown),
             Response::Hello(HelloOutcome::Welcome {
                 your_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 4433),
@@ -1182,10 +1227,12 @@ mod tests {
         let k2 = ConnectionKey([2; 32]);
         let bad_list = Request::Register(SpaceList {
             account: AccountKey([3; 32]),
+            signers: vec![],
             tag: SpaceTag([4; 32]),
             number: 1,
             keys: vec![k2, k1],
             replaces: None,
+            adds_only: false,
             sig: Signature([0; 64]),
         });
         assert_eq!(

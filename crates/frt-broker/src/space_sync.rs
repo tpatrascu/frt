@@ -177,7 +177,17 @@ impl Link {
                     server: list.server.encode(),
                     tag: list.tag.0,
                     replaces: list.replaces.map(|tag| tag.0),
+                    number: list.number,
                     connections: list.connections.iter().map(|key| key.0).collect(),
+                    adds_only: list.adds_only,
+                });
+            }
+            SyncEvent::SignersWanted { space, due } => {
+                self.tell_broker(Event::SignersWanted {
+                    space,
+                    server: due.server.encode(),
+                    replaces: due.replaces,
+                    owners: due.owners.iter().map(|owner| owner.0).collect(),
                 });
             }
             SyncEvent::Spaces { all } => {

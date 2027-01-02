@@ -16,10 +16,14 @@ use crate::identity::DeviceCert;
 use crate::message::MAX_SEEN_DEVICES;
 use crate::names::Name;
 use crate::schema::Schema;
-use crate::server::Server;
+use crate::server::{
+    Copies, MAX_COPIES, MAX_SIGNERS, Server, SignerKey, SignerLink, read_copies, write_copies,
+};
 
 /// Maximum encoded byte length of a single [`SignedGovOp`].
-pub const MAX_GOV_OP_BYTES: usize = 4096;
+///
+/// The longest one is for a server, with all keys that could ever sign for it.
+pub const MAX_GOV_OP_BYTES: usize = 16 * 1024;
 
 /// The most devices that a person can ever have in a space. Those that were removed count too,
 /// because each device keeps the number of their last change. Otherwise, a single member could fill
@@ -102,6 +106,15 @@ pub enum GovOp {
     SetSpaceName { name: Name },
     /// Owner enters the server that helps the devices of the space, or removes it. Everybody sees it.
     SetServer { server: Option<Server> },
+    /// Owner gives others the key that signs for the server, or replaces it. That counts only while
+    /// `base` is the last one. If two owners do it at the same time, the first one has done it.
+    SetSigners {
+        base: SignerKey,
+        /// The key that replaces it, signed by it.
+        next: Option<SignerLink>,
+        /// Of the new key for everybody who may have it. Without a new one, for those who lack it.
+        copies: Copies,
+    },
 }
 
 impl GovOp {
@@ -166,6 +179,17 @@ impl GovOp {
                 out.number(6);
                 out.blob(&inner.0);
             }
+            GovOp::SetSigners { base, next, copies } => {
+                let mut inner = Writer(Vec::new());
+                inner.bytes(base);
+                inner.byte(u8::from(next.is_some()));
+                if let Some(next) = next {
+                    next.write_to(&mut inner);
+                }
+                write_copies(copies, &mut inner);
+                out.number(7);
+                out.blob(&inner.0);
+            }
         }
     }
 
@@ -217,6 +241,15 @@ impl GovOp {
                     1 => Some(Server::read_from(&mut rec)?),
                     other => return Err(Malformed::InvalidBool(other)),
                 },
+            },
+            7 => GovOp::SetSigners {
+                base: rec.array()?,
+                next: match rec.byte()? {
+                    0 => None,
+                    1 => Some(SignerLink::read_from(&mut rec)?),
+                    other => return Err(Malformed::InvalidBool(other)),
+                },
+                copies: read_copies(&mut rec)?,
             },
             other => return Err(Malformed::UnknownCase(other)),
         };
@@ -500,6 +533,7 @@ pub struct SpaceMembers {
     pub epoch: u64,
     pub members: BTreeMap<PersonKey, Role>,
     pub devices: BTreeMap<DeviceKey, DeviceRecord>,
+    pub server: Option<Server>,
 }
 
 impl SpaceMembers {
@@ -516,7 +550,12 @@ impl SpaceMembers {
             epoch,
             members,
             devices,
+            server: None,
         }
+    }
+
+    pub fn with_server(self, server: Option<Server>) -> Self {
+        Self { server, ..self }
     }
 
     /// Role of an active device's person, or `None` if the device is unknown, inactive, or its
@@ -671,7 +710,40 @@ impl SpaceMembers {
                 if !author_role.is_owner() {
                     return Err(GovRefusal::NotOwner);
                 }
-                delta.server = Some(server.clone());
+                let mut server = server.clone();
+                if let (Some(new), Some(old)) = (&mut server, &self.server)
+                    && new.is_same(old)
+                {
+                    // Only the addresses are new. Whoever has entered them may not have known the last key.
+                    (new.signers).clone_from(&old.signers);
+                    new.copies.clone_from(&old.copies);
+                }
+                self.server.clone_from(&server);
+                delta.server = Some(server);
+            }
+            GovOp::SetSigners { base, next, copies } => {
+                if !author_role.is_owner() {
+                    return Err(GovRefusal::NotOwner);
+                }
+                let server = self.server.as_mut().filter(|it| it.signer() == *base);
+                // Otherwise another owner was faster, or the server is gone.
+                if let Some(server) = server {
+                    match next {
+                        Some(next) if server.signers.len() < MAX_SIGNERS => {
+                            server.signers.push(*next);
+                            server.copies.clone_from(copies);
+                        }
+                        Some(_) => {}
+                        None => {
+                            for (person, copy) in copies {
+                                if server.copies.len() < MAX_COPIES {
+                                    server.copies.entry(*person).or_insert(*copy);
+                                }
+                            }
+                        }
+                    }
+                    delta.server = Some(self.server.clone());
+                }
             }
             GovOp::RemoveDevice {
                 person,
@@ -706,6 +778,7 @@ impl SpaceMembers {
 mod tests {
     use super::*;
     use crate::crypto::DeviceSecret;
+    use crate::server::example;
     use crate::test_tables::{insert, schema};
 
     fn assert_strictly_canonical<T>(
@@ -763,17 +836,20 @@ mod tests {
             },
             GovOp::SetServer { server: None },
             GovOp::SetServer {
-                server: Some(crate::server::Server {
-                    key: crate::server::ServerKey(dev.public().0),
-                    addresses: vec!["192.0.2.7:4433".into(), "mail.example.org:4433".into()],
-                    purpose: crate::server::Purpose::Mailbox,
-                    account: crate::server::SealedAccount::seal(
-                        &owner,
-                        crate::server::ServerKey(dev.public().0),
-                        &[9; 32],
-                    )
-                    .unwrap(),
+                server: Some(example(&[owner.public(), bob.public()], [9; 32])),
+            },
+            GovOp::SetSigners {
+                base: [7; 32],
+                next: None,
+                copies: BTreeMap::new(),
+            },
+            GovOp::SetSigners {
+                base: [7; 32],
+                next: Some(SignerLink {
+                    key: [8; 32],
+                    sig: Signature([6; 64]),
                 }),
+                copies: example(&[owner.public(), bob.public()], [9; 32]).copies,
             },
         ];
 
@@ -844,6 +920,101 @@ mod tests {
             state.apply_gov(home.public(), number, &op).unwrap();
         }
         assert!(state.can_write(his.public()));
+    }
+
+    /// Who can sign for the server follows from the order of the decisions, and from nothing else.
+    #[test]
+    fn only_the_last_key_can_be_replaced() {
+        let (owner, bob, eva) = (person(1), person(2), person(3));
+        let [home, his] = [11, 12].map(|seed| DeviceSecret::from_seed([seed; 32]));
+        let certified = |person, device| {
+            let cert = DeviceCert::for_device(person, device);
+            (device.public(), DeviceRecord::from_cert(cert))
+        };
+        let roles = [(owner.public(), Role::Owner), (bob.public(), Role::Writer)];
+        let devices = [certified(&owner, &home), certified(&bob, &his)];
+        let mut state = SpaceMembers::new(7, home.public(), 1, roles.into(), devices.into());
+        let mut number = 0;
+        let mut decide = |state: &mut SpaceMembers, person: &PersonSecret, op| {
+            number += 1;
+            let device = match person.public() == owner.public() {
+                true => home.public(),
+                false => his.public(),
+            };
+            let op = SignedGovOp::sign(7, person, device, number, op);
+            state.apply_gov(device, number, &op)
+        };
+        let first = example(&[owner.public()], [1; 32]);
+        let link = |seed: u8| SignerLink {
+            key: [seed; 32],
+            sig: Signature([seed; 64]),
+        };
+        let copies = |of: &[&PersonSecret], seed| {
+            let of: Vec<_> = of.iter().map(|person| person.public()).collect();
+            example(&of, [seed; 32]).copies
+        };
+        let signers = |base, next, copies| GovOp::SetSigners { base, next, copies };
+        let (base, all) = (first.signer(), copies(&[&owner, &bob], 1));
+
+        // Without a server, nothing happens.
+        let op = signers(base, None, all.clone());
+        let delta = decide(&mut state, &owner, op.clone()).unwrap();
+        assert_eq!(delta, GovDelta::default());
+
+        let server = Some(first.clone());
+        decide(&mut state, &owner, GovOp::SetServer { server }).unwrap();
+        assert_eq!(
+            decide(&mut state, &bob, op.clone()),
+            Err(GovRefusal::NotOwner)
+        );
+        // Whoever has a copy keeps it.
+        let other = copies(&[&owner], 9);
+        decide(&mut state, &owner, signers(base, None, other)).unwrap();
+        assert_eq!(state.server, Some(first.clone()));
+        let delta = decide(&mut state, &owner, op.clone()).unwrap();
+        assert_eq!(delta.server, Some(state.server.clone()));
+        assert_eq!(state.server.as_ref().unwrap().copies, all);
+
+        // Two replace the same key. The first one has done it, and the old key gets no more copies.
+        let new = copies(&[&owner], 2);
+        decide(
+            &mut state,
+            &owner,
+            signers(base, Some(link(2)), new.clone()),
+        )
+        .unwrap();
+        let late = [signers(base, Some(link(3)), all.clone()), op];
+        for late in late {
+            let delta = decide(&mut state, &owner, late).unwrap();
+            assert_eq!(delta, GovDelta::default());
+        }
+        let server = state.server.clone().unwrap();
+        assert_eq!((server.signer(), &server.copies), ([2; 32], &new));
+
+        // Somebody who has not heard of it enters other addresses.
+        let moved = Server {
+            addresses: vec!["192.0.2.9:1".into()],
+            ..first.clone()
+        };
+        let server = Some(moved.clone());
+        decide(&mut state, &owner, GovOp::SetServer { server }).unwrap();
+        let now = state.server.clone().unwrap();
+        assert_eq!((now.addresses, now.copies), (moved.addresses, new.clone()));
+        assert_eq!(now.signers.len(), 2);
+
+        // The server knows only so many.
+        for seed in 3..=MAX_SIGNERS as u8 + 1 {
+            let base = state.server.as_ref().unwrap().signer();
+            let all = copies(&[&owner, &eva], 7);
+            decide(&mut state, &owner, signers(base, Some(link(seed)), all)).unwrap();
+        }
+        let last = state.server.clone().unwrap();
+        assert!(last.signers.len() == MAX_SIGNERS && last.signer() == [MAX_SIGNERS as u8; 32]);
+        assert!(last.is_valid());
+    }
+
+    fn person(seed: u8) -> PersonSecret {
+        PersonSecret::from_seed([seed; 32])
     }
 
     #[test]
