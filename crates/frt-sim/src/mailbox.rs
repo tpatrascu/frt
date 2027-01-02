@@ -70,6 +70,7 @@ macro_rules! counts {
             }
 
             /// At least so often in 1,000 runs.
+            #[expect(unused_comparisons, reason = "some of them can be missing")]
             pub fn too_rare(&self) -> Vec<&'static str> {
                 let mut rare = Vec::new();
                 $(if self.$name < $least { rare.push($text); })*
@@ -96,6 +97,7 @@ counts! {
     joins: "devices that have joined", 50;
     wiped: "servers that have lost everything", 30;
     removed: "devices that were removed", 200;
+    unlisted: "devices that had to meet somebody, because nobody knew their connection", 0;
     left: "servers that were removed", 200;
     second_owner: "removals by an owner that is not the home", 30;
     saving: "runs with devices that save energy", 200;
@@ -172,6 +174,9 @@ struct World<'c> {
     was_wiped: bool,
     /// With the epoch that it must never reach.
     removed: BTreeMap<usize, u64>,
+    /// Whose connection was not known in time to whoever closed the old name, and who that was. This
+    /// is a known limit: such a device has to meet somebody.
+    unlisted: BTreeMap<usize, usize>,
     keys: u64,
     ids: u64,
     /// Nothing gets lost anymore.
@@ -263,6 +268,7 @@ impl<'c> World<'c> {
             has_server: false,
             was_wiped: false,
             removed: BTreeMap::new(),
+            unlisted: BTreeMap::new(),
             keys: 1,
             ids: 0,
             is_calm: false,
@@ -443,6 +449,14 @@ impl<'c> World<'c> {
                     &connections,
                     self.now,
                 );
+                if replaces.is_some() {
+                    let devices = computer.tx.devices().map_err(text)?;
+                    let unlisted = (self.computers.iter().enumerate()).filter(|(_, other)| {
+                        devices.get(&other.device()).is_some_and(|it| it.active)
+                            && !connections.contains(&other.connection)
+                    });
+                    self.unlisted.extend(unlisted.map(|(other, _)| (other, n)));
+                }
                 let list = list.map(|list| Request::Register(list).encode());
                 self.say(n, ToMail::List { id, list });
             }
@@ -1088,6 +1102,14 @@ impl<'c> World<'c> {
             self.act(n, actions);
         }
         self.run_for(40 * MINUTE)?;
+        for (n, signer) in std::mem::take(&mut self.unlisted) {
+            if !self.removed.contains_key(&n) && !self.removed.contains_key(&signer) {
+                self.counts.unlisted += 1;
+                self.note(|| format!("{n} was not on a list, and meets {signer}"));
+                self.meet(n, signer)?;
+                self.run_for(40 * MINUTE)?;
+            }
+        }
         self.check()?;
         self.check_silence()?;
         self.end_server()

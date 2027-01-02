@@ -858,9 +858,12 @@ impl Space {
         let mut next: Option<(What, u64)> = None;
         let mut help = BTreeMap::new();
         if let Some((from, to)) = self.memory.again {
-            let log = self
-                .log_line()
-                .map(|line| (line.what, from.max(line.after)));
+            // Perhaps nobody has brought what is before that yet, if the server had lost it. If this
+            // began later, it would look as if all of it was there.
+            let mut lines = self.stock.lines.iter().enumerate();
+            let log = lines
+                .find(|(_, line)| matches!(line.what, What::Log(_)))
+                .map(|(at, line)| (line.what, from.min(self.there(at)).max(line.after)));
             match log.filter(|&(_, from)| from < to) {
                 Some(log) => next = Some(log),
                 None => self.memory.again = None,

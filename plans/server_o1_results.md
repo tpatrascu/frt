@@ -337,6 +337,13 @@ Before, the runs excused devices that lag behind if the server had lost everythi
 | `frt-broker`, `b1.rs`, `b2.rs`, `store_sandbox.rs`, and `invitations_that_are_not_valid_get_the_same_answer` | Failed once or twice because of a time limit, with the build folder on a network drive. On a local disk, `b1.rs` and `b2.rs` pass 4 of 4 times, `store_sandbox.rs` 8 of 8, and the last one 56 of 56 |
 | `frt-cli`, `the_broker_starts_a_new_app_with_exactly_its_needs` | Fails in a worktree inside the main folder, because `cargo` then takes the new app for a part of the outer workspace. Passes elsewhere |
 
+### After the rebase on main (2027-01-02)
+
+- **The home remembers lost entries also because of the mailbox.** On `main`, it now saves who has shown that its log was longer. What a mailbox shows is kept there too, under the key of the home itself, so it still counts after a restart, for at most 7 days. Before, it was forgotten with the session.
+- **Found by 2 of 3,000 new random runs:**
+  - **A gap in the log on a server that had lost everything.** A computer that signs lists repeated the log for a new device from the last list on, although nobody had brought what is before that yet. The server then seemed to have all of it, and a device that was off never got the middle part. Now it begins with what the server lacks. This mistake was in phase C from the start.
+  - **The known limit of 10 minutes** (see below): a device whose connection nobody has brought in time. The runs now know it. They let such a device meet somebody, and only then compare.
+
 ### For the next phases (C)
 
 - **Open:** the long random runs: 20,000 of `--test mailbox`, which phase F asks for, and those of `--test net`. The user decides when they run.

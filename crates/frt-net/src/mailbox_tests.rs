@@ -44,6 +44,8 @@ struct Device {
     is_on: bool,
     /// What its store was given.
     taken: Vec<Vec<u8>>,
+    /// Which pieces it was asked for, and after which number.
+    loaded: Vec<(What, u64)>,
     /// How much that was when it went over to another name.
     taken_at_change: Option<usize>,
     /// The names that it went over to.
@@ -99,6 +101,7 @@ impl World {
                 },
                 is_on: false,
                 taken: vec![],
+                loaded: vec![],
                 taken_at_change: None,
                 names: vec![],
                 connects: 0,
@@ -199,6 +202,7 @@ impl World {
         let device = &mut self.devices[n];
         Some(match said {
             FromMail::Load { id, what, after } => {
+                device.loaded.push((what, after));
                 let mut lines = device.stock.lines.iter();
                 let line = lines.find(|line| line.what == what && line.last > after);
                 let piece = line.map(|line| (line.last, format!("{what:?} {}", line.last).into()));
@@ -551,6 +555,33 @@ fn whoever_is_new_on_the_list_gets_what_all_others_have_confirmed() {
     world.run_for(MINUTE_MS);
     let taken = &world.devices[2].taken;
     assert_eq!(*taken, [format!("{LOG:?} 2").into_bytes()]);
+}
+
+/// The home is off, and the server has nothing yet. If the log began with what is new for the new
+/// device, it would look as if everything before that was there too.
+#[test]
+fn what_is_repeated_for_a_new_device_begins_with_what_the_server_lacks() {
+    let mut world = World::new(2);
+    let new = world.devices.pop().unwrap();
+    let log = |last| Line {
+        what: LOG,
+        after: 0,
+        last,
+        is_own: false,
+    };
+    world.devices[0].stock.lines = vec![log(7)];
+    world.switch_on(0);
+    world.run_for(SECOND_MS);
+    // Others may be faster, so it has not brought the log yet.
+    assert_eq!((world.devices[0].loaded.len(), world.puts), (0, 0));
+    world.devices.push(new);
+    world.change(0, |stock| {
+        stock.lines = vec![log(9)];
+        stock.members = Hash([2; 32]);
+    });
+    world.run_for(SECOND_MS);
+    assert_eq!(world.devices[0].loaded, [(LOG, 0)]);
+    assert_eq!(world.puts, 1);
 }
 
 #[test]
