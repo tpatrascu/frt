@@ -9,6 +9,7 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use crate::bpf::{SECCOMP_GET_NOTIF_SIZES, SeccompData};
+use crate::profiles::MAX_TESTED_SYSCALL_NR;
 
 /// `_IOWR('!', 0, struct seccomp_notif)` on x86_64 Linux (`sizeof(seccomp_notif) == 80`).
 pub const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xc050_2100;
@@ -219,6 +220,9 @@ pub enum SyscallAction {
     FloodLimitExceeded,
 }
 
+/// Under this number, [`SyscallTracker`] counts all calls above [`MAX_TESTED_SYSCALL_NR`] together.
+pub const UNKNOWN_SYSCALL_NR: u32 = u32::MAX;
+
 /// Per-process refused-syscall counter and 1-second rate-limit flood guard.
 #[derive(Debug, Clone)]
 pub struct SyscallTracker {
@@ -260,6 +264,13 @@ impl SyscallTracker {
     /// Record one refused syscall number `nr` at timestamp `now`.
     pub fn record(&mut self, nr: u32, now: Instant) -> SyscallAction {
         self.total = self.total.saturating_add(1);
+        // The app chooses the number, and there are a billion that do not exist. Each one of its
+        // own would fill the memory of the broker.
+        let nr = if nr > MAX_TESTED_SYSCALL_NR {
+            UNKNOWN_SYSCALL_NR
+        } else {
+            nr
+        };
         *self.counts.entry(nr).or_insert(0) += 1;
 
         if let Some(limit) = self.max_per_second {
@@ -552,5 +563,22 @@ mod tests {
         assert_eq!(t.record(41, t1), SyscallAction::Counted);
         assert_eq!(t.total(), 7);
         assert_eq!(t.distinct_count(), 4);
+    }
+
+    #[test]
+    fn invented_numbers_take_no_memory() {
+        let mut t = SyscallTracker::new();
+        let t0 = Instant::now();
+        // 900 per second, which is below the limit for floods.
+        for i in 0..1_000_000_u32 {
+            let now = t0 + Duration::from_micros(u64::from(i) * 1_111);
+            assert_ne!(t.record(i, now), SyscallAction::FloodLimitExceeded);
+        }
+        assert_eq!(t.total(), 1_000_000);
+        assert_eq!(t.distinct_count(), MAX_TESTED_SYSCALL_NR as usize + 2);
+        assert_eq!(
+            t.counts()[&UNKNOWN_SYSCALL_NR],
+            999_999 - u64::from(MAX_TESTED_SYSCALL_NR)
+        );
     }
 }
