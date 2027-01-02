@@ -168,6 +168,14 @@ impl Sync {
     }
 }
 
+/// So long until the next look at the list. The end comes from a store, also through the file, and a
+/// store that was taken over can name one that no clock can express. A day is enough, because the
+/// loop then looks again.
+fn wait_for_end(end: u64, now_secs: u64) -> Duration {
+    const DAY: u64 = 24 * 60 * 60;
+    Duration::from_secs(end.saturating_sub(now_secs).min(DAY))
+}
+
 /// `false` if the channel is broken.
 fn flush(ep: RawFd, channel: &mut Channel) -> bool {
     if channel.state.is_closed()
@@ -196,7 +204,7 @@ impl Loop {
             let spaces = sync.directory.lock();
             (spaces.shared(now_secs), spaces.next_end(now_secs))
         };
-        sync.recheck = next_end.map(|end| now + Duration::from_secs(end - now_secs));
+        sync.recheck = next_end.map(|end| now + wait_for_end(end, now_secs));
         let wanted = !shared.is_empty() || !sync.asking.is_empty() || sync.pair.is_some();
         let actions = sync.life.want(wanted, now);
         self.act_sync(actions);
@@ -968,5 +976,20 @@ pub(super) fn status<W: Copy>(life: Option<&StoreLife<W>>) -> StoreStatus {
         phase: life.map_or(Phase::Stopped, StoreLife::phase),
         failures: life.map_or(0, StoreLife::failures),
         last_failure: life.and_then(StoreLife::last_failure).map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_end_of_an_invitation_stops_the_clock() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        assert_eq!(wait_for_end(1_060, 1_000), Duration::from_secs(60));
+        assert_eq!(wait_for_end(u64::MAX, 1_000), day);
+        // The clock can also go back between two looks.
+        assert_eq!(wait_for_end(10, 1_000), Duration::ZERO);
+        let _ = Instant::now() + wait_for_end(u64::MAX, 0);
     }
 }
